@@ -4,7 +4,7 @@ import { Activity, Save, RefreshCw, Search, AlertTriangle, FileCog, KeyRound, Cl
 import { Link } from 'react-router-dom';
 import TopBar from '../components/TopBar';
 
-const API_URL = '/api'; // All backend endpoints live under /api (same origin)
+import { API_URL } from '../lib/base';
 
 const TASK_META = {
     score_stage1: { label: '① Screen' },

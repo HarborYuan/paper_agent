@@ -15,8 +15,7 @@ import Projects from './pages/Projects';
 import LogViewer from './components/LogViewer';
 import './home.css';
 import PipelineBacklog from './components/PipelineBacklog';
-
-const API_URL = '/api'; // All backend endpoints live under /api (same origin)
+import { API_URL, BASE, isEmbedMode } from './lib/base';
 
 function AppContent() {
   const [showLogs, setShowLogs] = useState(false);
@@ -273,8 +272,12 @@ function AppContent() {
 }
 
 function App() {
+  useEffect(() => {
+    document.documentElement.classList.toggle('pa-embed', isEmbedMode());
+  }, []);
+
   return (
-    <BrowserRouter>
+    <BrowserRouter basename={BASE || undefined}>
       <Routes>
         <Route path="/" element={<AppContent />} />
         <Route path="/paper/:id" element={<PaperDetail />} />

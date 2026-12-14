@@ -7,7 +7,7 @@ import TopBar from '../components/TopBar';
 import DigestCard from '../components/DigestCard';
 import { COLUMNS } from '../lib/papers';
 
-const API_URL = '/api'; // All backend endpoints live under /api (same origin)
+import { API_URL } from '../lib/base';
 
 const TIME_RANGES = [
     { label: '7d', value: 7 },

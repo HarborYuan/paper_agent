@@ -8,7 +8,7 @@ import DateGroup from './DateGroup';
 import DigestCard from './DigestCard';
 import { COLUMNS } from '../lib/papers';
 
-const API_URL = '/api';
+import { API_URL } from '../lib/base';
 
 const dayLabel = (iso) => {
     const [y, m, d] = iso.split('-').map(Number);

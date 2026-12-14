@@ -3,7 +3,7 @@ import axios from 'axios';
 import { Link } from 'react-router-dom';
 import { Sparkles } from 'lucide-react';
 
-const API_URL = '/api';
+import { API_URL } from '../lib/base';
 
 // Embedding neighbours of a paper, as a compact list in the `.pa` look (home.css).
 export default function RelatedPapers({ paperId, k = 8 }) {

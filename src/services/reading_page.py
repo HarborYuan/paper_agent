@@ -13,20 +13,28 @@ e = lambda s: html.escape(s or "", quote=True)
 norm = lambda t: re.sub(r"\s+", " ", t or "").strip()
 
 
-def author_link(name: str) -> str:
+def _norm_prefix(base_prefix: str) -> str:
+    p = (base_prefix or "").strip()
+    if not p or p == "/":
+        return ""
+    return "/" + p.strip("/")
+
+
+def author_link(name: str, base_prefix: str = "") -> str:
     """An author's name linking to their page in the app (/author/<url-encoded name>)."""
-    return f"<a class='au' href='/author/{quote(name, safe='')}'>{e(name)}</a>"
+    prefix = _norm_prefix(base_prefix)
+    return f"<a class='au' href='{prefix}/author/{quote(name, safe='')}'>{e(name)}</a>"
 
 
-def authors_html(names: List[str], short: bool = False) -> str:
+def authors_html(names: List[str], short: bool = False, base_prefix: str = "") -> str:
     """Comma-separated author links; `short` keeps the first four and always the last one."""
     if not short:
-        return ", ".join(author_link(a) for a in names)
+        return ", ".join(author_link(a, base_prefix) for a in names)
     shown, hidden, last = short_authors(names)
-    out = ", ".join(author_link(a) for a in shown)
+    out = ", ".join(author_link(a, base_prefix) for a in shown)
     if last is not None:
         rest = ", ".join(names[len(shown):-1])
-        out += f", <span class='more' title='{e(rest)}'>… +{hidden}</span>, {author_link(last)}"
+        out += f", <span class='more' title='{e(rest)}'>… +{hidden}</span>, {author_link(last, base_prefix)}"
     return out
 
 KATEX = """<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.css">
@@ -181,7 +189,10 @@ def _projects(paper_id):
         return []
 
 
-def render(paper, reading: Optional[dict], fig_base: str = "/api/figures/") -> str:
+def render(paper, reading: Optional[dict], fig_base: Optional[str] = None, base_prefix: str = "") -> str:
+    prefix = _norm_prefix(base_prefix)
+    if fig_base is None:
+        fig_base = f"{prefix}/api/figures/"
     reason = {}
     try:
         reason = json.loads(paper.score_reason) if paper.score_reason else {}
@@ -255,7 +266,8 @@ def render(paper, reading: Optional[dict], fig_base: str = "/api/figures/") -> s
                         f"{'<span class=tag>Translation</span>' + zh_tr if zh_tr else ''}{call}</div></div>")
     else:
         status = (reading or {}).get("status")
-        msg = {"RUNNING": "Deep read in progress — refresh in a minute or two.",
+        msg = {"PREPARING": "Deep read is preparing the paper — refresh in a minute or two.",
+               "RUNNING": "Deep read in progress — refresh in a minute or two.",
                "PENDING": "Deep read queued.",
                "ERROR": f"Deep read failed: {e((reading or {}).get('error'))}"}.get(status, "No deep read yet. Trigger one from the paper page or the MCP tool <code>deep_read_paper</code>.")
         body.append(f"<div class='notice'>{msg}</div>")
@@ -269,16 +281,16 @@ def render(paper, reading: Optional[dict], fig_base: str = "/api/figures/") -> s
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{e(paper.title[:80])}</title><style>{CSS}</style>{KATEX}</head><body>
 <input class="mode" type="radio" name="m" id="m-bi" checked><input class="mode" type="radio" name="m" id="m-zh"><input class="mode" type="radio" name="m" id="m-en">
-<div class="top"><div class="in"><a href="/paper/{e(paper.id)}">← Paper</a><span class="crumb">{e(paper.title)}</span>
+<div class="top"><div class="in"><a href="{prefix}/paper/{e(paper.id)}">← Paper</a><span class="crumb">{e(paper.title)}</span>
 <span class="seg"><label for="m-bi">Bilingual</label><label for="m-zh">Chinese</label><label for="m-en">English</label></span></div></div>
 <nav class="toc">{''.join(toc)}</nav>
 <main>
 <section class="hero">
 <div class="kicker">{pill(final.get('verdict'))}<a href="https://arxiv.org/abs/{e(paper.id)}">arXiv {e(paper.id)}</a><a href="https://arxiv.org/pdf/{e(paper.id)}">PDF</a><a href="https://arxiv.org/html/{e(paper.id)}">HTML</a><span>score {paper.score if paper.score is not None else '–'}</span></div>
 <h1>{e(paper.title)}</h1>
-<div class="authors">{authors_html(paper.authors_list)}</div>
+<div class="authors">{authors_html(paper.authors_list, base_prefix=prefix)}</div>
 <div class="aff">{e(' · '.join(affs))}</div>
-{('<div class="kicker" style="margin:-8px 0 14px">' + ''.join(f'<a class="pill worth_reading" href="/projects">{e(n)}</a>' for n in _projects(paper.id)) + '</div>') if _projects(paper.id) else ''}
+{('<div class="kicker" style="margin:-8px 0 14px">' + ''.join(f'<a class="pill worth_reading" href="{prefix}/projects">{e(n)}</a>' for n in _projects(paper.id)) + '</div>') if _projects(paper.id) else ''}
 {f'<p class="tldr">{e(summary_tldr(paper.summary_personalized, 600))}</p>' if paper.summary_personalized else ''}
 <div class="steps">
 <div class="step"><div class="h">① Screen · {e(s1.get('model', ''))}</div>relevance <b>{s1.get('relevance', '–')}</b> · {e(s1.get('matched_section', ''))}<div class="d">{e(s1.get('one_line_reason'))}</div></div>
@@ -310,8 +322,10 @@ PICKS_CSS = """
 
 
 def render_picks(days: List[tuple], readings: Dict[str, dict], projects: Dict[str, List[str]],
-                 prev_date: Optional[str], next_date: Optional[str], title: str) -> str:
+                 prev_date: Optional[str], next_date: Optional[str], title: str,
+                 base_prefix: str = "") -> str:
     """days: [(date_str, [Paper, ...])]; readings: {paper_id: {"status", "flags": {"q": n, "b": n}}}."""
+    prefix = _norm_prefix(base_prefix)
     blocks = []
     for day, papers in days:
         cards = []
@@ -335,15 +349,15 @@ def render_picks(days: List[tuple], readings: Dict[str, dict], projects: Dict[st
             tl = summary_tldr(p.summary_personalized, 400) if p.summary_personalized else fin.get("one_line_reason", "")
             cards.append(f"""<article class="pick"><span class="pill {v or ''}">{VL.get(v, '–')}</span>
 <span class="meta"> &nbsp;{e(p.id)} · {e(p.main_affiliation or '')}</span>
-<h3><a href="/read/{e(p.id)}">{e(p.title)}</a></h3><div class="meta">{authors_html(p.authors_list, short=True)}</div><div class="tl">{e(tl)}</div><div class="chips">{''.join(chips)}</div></article>""")
+<h3><a href="{prefix}/read/{e(p.id)}">{e(p.title)}</a></h3><div class="meta">{authors_html(p.authors_list, short=True, base_prefix=prefix)}</div><div class="tl">{e(tl)}</div><div class="chips">{''.join(chips)}</div></article>""")
         blocks.append(f"<div class='day'>{e(day)} <small>{len(papers)} picks</small></div>" + "".join(cards))
     if not blocks:
         blocks.append("<div class='notice'>No Must Read / Worth Reading papers in this range yet.</div>")
-    pager = "<div class='pager'>" + (f"<a href='/picks?date={prev_date}'>← Earlier</a>" if prev_date else "<span></span>") \
-        + (f"<a href='/picks?date={next_date}'>Later →</a>" if next_date else "<span></span>") + "</div>"
+    pager = "<div class='pager'>" + (f"<a href='{prefix}/picks?date={prev_date}'>← Earlier</a>" if prev_date else "<span></span>") \
+        + (f"<a href='{prefix}/picks?date={next_date}'>Later →</a>" if next_date else "<span></span>") + "</div>"
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{e(title)}</title><style>{CSS}{PICKS_CSS}</style></head><body>
-<div class="top"><div class="in"><a href="/">← Digest</a><span class="crumb">{e(title)}</span><a href="/projects">Projects</a></div></div>
+<div class="top"><div class="in"><a href="{prefix or '/'}">← Digest</a><span class="crumb">{e(title)}</span><a href="{prefix}/projects">Projects</a></div></div>
 <main style="max-width:900px">
 <div class="hero"><h1>Daily Picks</h1><div class="kicker">Must Read and Worth Reading papers by publication date · open one for the bilingual reading page</div></div>
 {''.join(blocks)}{pager}

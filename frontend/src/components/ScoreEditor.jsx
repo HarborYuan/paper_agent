@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import axios from 'axios';
 import { Check, X } from 'lucide-react';
 
-const API_URL = '/api';
+import { API_URL } from '../lib/base';
 
 // The "★ 92" score chip of the `.pa` pages; click to set a user score (0-100).
 // `onSaved(score)` runs after the PATCH succeeds.

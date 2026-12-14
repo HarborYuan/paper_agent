@@ -12,9 +12,9 @@ import RelatedPapers from '../components/RelatedPapers';
 import { companyLogo } from '../lib/companyLogo';
 import { VERDICT_LABEL, finalVerdict } from '../lib/papers';
 import { copyText } from '../lib/clipboard';
+import { API_URL, withBase } from '../lib/base';
 
-const API_URL = '/api'; // All backend endpoints live under /api (same origin)
-const BUSY = ['STARTING', 'PENDING', 'RUNNING'];
+const BUSY = ['STARTING', 'PENDING', 'PREPARING', 'RUNNING'];
 
 // Only the "## TL;DR" section is shown; older papers may still carry the long structured summary in the DB.
 function tldrOnly(md) {
@@ -81,7 +81,7 @@ const PaperDetail = () => {
 
     const handleDeepRead = async () => {
         if (deepState === 'DONE') {
-            window.open(`/read/${id}`, '_blank');
+            window.open(withBase(`/read/${id}`), '_blank');
             return;
         }
         if (BUSY.includes(deepState)) return;
@@ -102,7 +102,7 @@ const PaperDetail = () => {
         setDeepState('NONE');
         axios.get(`${API_URL}/papers/${id}/reading`).then(res => {
             setDeepState(res.data.status);
-            if (res.data.status === 'PENDING' || res.data.status === 'RUNNING') pollDeepRead();
+            if (BUSY.includes(res.data.status)) pollDeepRead();
         }).catch(() => {});
         return () => clearInterval(pollRef.current);
         // eslint-disable-next-line react-hooks/exhaustive-deps

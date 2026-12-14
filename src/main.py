@@ -1,10 +1,10 @@
 import os
 import json
 
-from fastapi import FastAPI, APIRouter, BackgroundTasks, HTTPException, Depends, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, APIRouter, BackgroundTasks, HTTPException, Depends, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from sqlmodel import Session, select, SQLModel, func
 from sqlalchemy.orm import defer
@@ -1237,12 +1237,39 @@ def read_root():
     return {"message": "Welcome to Paper Agent. POST /api/run to start processing.", "docs": "/docs", "api_prefix": "/api", "version": APP_VERSION}
 
 
+_PREFIX_RE = re.compile(r"^/[A-Za-z0-9._~/-]+$")
+
+
+def _forwarded_prefix(request: Request) -> str:
+    """Return sanitized X-Forwarded-Prefix (e.g. '/pa') when behind a subpath proxy, else ''."""
+    raw = (request.headers.get("x-forwarded-prefix") or "").split(",", 1)[0].strip()
+    if not raw or raw == "/":
+        return ""
+    cleaned = "/" + raw.strip("/")
+    return cleaned if _PREFIX_RE.match(cleaned) else ""
+
+
+def _rewrite_spa_index(html_text: str, prefix: str) -> str:
+    """Adapt built Vite index.html for a subpath reverse proxy (no-op when prefix is empty)."""
+    if not prefix:
+        return html_text
+    out = (html_text
+           .replace('src="/assets/', f'src="{prefix}/assets/')
+           .replace('href="/assets/', f'href="{prefix}/assets/')
+           .replace('href="/favicon', f'href="{prefix}/favicon'))
+    meta = f'<meta name="pa-base" content="{prefix}" />'
+    if "</head>" in out:
+        out = out.replace("</head>", f"  {meta}\n</head>", 1)
+    else:
+        out = meta + out
+    return out
+
+
 app.include_router(api)
 
 @app.get("/picks")
-def picks_page(date: Optional[str] = None, days: int = 7, session: Session = Depends(get_session)):
+def picks_page(request: Request, date: Optional[str] = None, days: int = 7, session: Session = Depends(get_session)):
     """Must Read / Worth Reading papers for `days` publication days ending at `date` (default: latest)."""
-    from fastapi.responses import HTMLResponse
     verdicts = ("must_read", "worth_reading")
     rows = session.exec(select(Paper).where(Paper.status.in_(["SUMMARIZED", "PUSHED"])).options(defer(Paper.full_text))
                         .order_by(Paper.published_at.desc()).limit(3000)).all()
@@ -1260,19 +1287,24 @@ def picks_page(date: Optional[str] = None, days: int = 7, session: Session = Dep
     projects = {pid: project_service.projects_of(pid) for pid in ids}
     later = all_days[max(0, i - days)] if i > 0 else None
     earlier = all_days[i + days] if i + days < len(all_days) else None
-    return HTMLResponse(reading_page.render_picks(by_day, readings, projects, earlier, later, "Daily Picks"),
-                        headers={"Cache-Control": "no-cache"})
+    return HTMLResponse(
+        reading_page.render_picks(by_day, readings, projects, earlier, later, "Daily Picks",
+                                  base_prefix=_forwarded_prefix(request)),
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 @app.get("/read/{paper_id:path}")
-def read_page(paper_id: str, session: Session = Depends(get_session)):
+def read_page(paper_id: str, request: Request, session: Session = Depends(get_session)):
     """Bilingual reading page: original paragraphs, Chinese gist + translation, flagged claims."""
-    from fastapi.responses import HTMLResponse
     paper = session.get(Paper, paper_id)
     if not paper:
         raise HTTPException(status_code=404, detail="Paper not found")
-    return HTMLResponse(reading_page.render(paper, verdict_pipeline.get_reading(paper_id)),
-                        headers={"Cache-Control": "no-cache"})
+    return HTMLResponse(
+        reading_page.render(paper, verdict_pipeline.get_reading(paper_id),
+                            base_prefix=_forwarded_prefix(request)),
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 # Root-level liveness probe (kept outside /api for docker/uptime checks)
@@ -1304,10 +1336,15 @@ if os.path.exists(frontend_dist):
     NO_CACHE = {"Cache-Control": "no-cache"}
 
     @app.get("/{full_path:path}")
-    async def serve_spa(full_path: str):
+    async def serve_spa(full_path: str, request: Request):
         # If the requested file exists on disk, serve it (e.g. favicon, manifest)
         file_path = os.path.join(frontend_dist, full_path)
         if full_path and os.path.isfile(file_path):
             return FileResponse(file_path, headers=NO_CACHE)
-        # Otherwise, serve index.html for client-side routing
-        return FileResponse(os.path.join(frontend_dist, "index.html"), headers=NO_CACHE)
+        # Otherwise, serve index.html for client-side routing (adapting asset paths when behind a subpath proxy)
+        index_path = os.path.join(frontend_dist, "index.html")
+        prefix = _forwarded_prefix(request)
+        if prefix:
+            with open(index_path, "r", encoding="utf-8") as f:
+                return HTMLResponse(_rewrite_spa_index(f.read(), prefix), headers=NO_CACHE)
+        return FileResponse(index_path, headers=NO_CACHE)

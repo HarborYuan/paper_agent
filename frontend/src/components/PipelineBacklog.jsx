@@ -3,7 +3,7 @@ import axios from 'axios';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, RotateCcw, Hourglass, ChevronDown, ChevronRight, BookOpen } from 'lucide-react';
 
-const API_URL = '/api';
+import { API_URL } from '../lib/base';
 const VERDICT = { must_read: 'Must Read', worth_reading: 'Worth Reading' };
 
 // What the pipeline still owes: failed deep reads (retried next run, or given up after repeated

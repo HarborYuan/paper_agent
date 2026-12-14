@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 import { Plus, Trash2, Save, Sparkles, X, BookOpen, Pause, Play } from 'lucide-react';
 import TopBar from '../components/TopBar';
 
-const API_URL = '/api';
+import { API_URL, withBase } from '../lib/base';
 
 // chip colours of home.css: seed = purple, auto = accent, manual = plain
 const SOURCE_CLS = { seed: 'chip b', manual: 'chip', auto: 'chip p' };
@@ -218,7 +218,7 @@ export default function Projects() {
                                                 </div>
                                                 {p.project_reason && <div className="why">{p.project_reason}</div>}
                                             </div>
-                                            <a href={`/read/${p.id}`} target="_blank" rel="noreferrer" title="Reading page" className="ic"><BookOpen size={15} /></a>
+                                            <a href={withBase(`/read/${p.id}`)} target="_blank" rel="noreferrer" title="Reading page" className="ic"><BookOpen size={15} /></a>
                                             <button type="button" onClick={() => dropPaper(p.id)} title="Remove from project" className="ic del"><X size={15} /></button>
                                         </li>
                                     ))}

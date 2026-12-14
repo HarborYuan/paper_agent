@@ -3,6 +3,7 @@ import AuthorList from './AuthorList';
 import ScoreEditor from './ScoreEditor';
 import { companyLogo } from '../lib/companyLogo';
 import { VERDICT_LABEL } from '../lib/papers';
+import { withBase } from '../lib/base';
 
 
 const shortDate = (iso) => {
@@ -16,7 +17,7 @@ const shortDate = (iso) => {
 const DigestCard = ({ paper, similarity }) => {
     const open = (e) => {
         if (e.target.closest('a,button,input')) return;
-        window.open(`/paper/${paper.id}`, '_blank');
+        window.open(withBase(`/paper/${paper.id}`), '_blank');
     };
 
     const cats = paper.all_categories || [];
@@ -32,7 +33,7 @@ const DigestCard = ({ paper, similarity }) => {
                 {similarity != null && <span className="chip p" title="Embedding similarity to your query">{(similarity * 100).toFixed(0)}% match</span>}
                 <span className="pa-meta">{paper.id} · {shortDate(paper.published_at)}</span>
             </div>
-            <h3><a href={`/paper/${paper.id}`} target="_blank" rel="noreferrer">{paper.title}</a></h3>
+            <h3><a href={withBase(`/paper/${paper.id}`)} target="_blank" rel="noreferrer">{paper.title}</a></h3>
             <div className="pa-authors">
                 <AuthorList authors={paper.authors} short linkClassName="au" moreClassName="pa-more" />
             </div>
@@ -43,11 +44,11 @@ const DigestCard = ({ paper, similarity }) => {
             <div className="pa-foot">
                 {cats.slice(0, 3).map(c => <span key={c} className="chip">{c}</span>)}
                 {cats.length > 3 && <span className="chip" title={cats.slice(3).join(', ')}>+{cats.length - 3}</span>}
-                {rd.status === 'DONE' && <a className="chip p" href={`/read/${paper.id}`} target="_blank" rel="noreferrer">reading page</a>}
+                {rd.status === 'DONE' && <a className="chip p" href={withBase(`/read/${paper.id}`)} target="_blank" rel="noreferrer">reading page</a>}
                 {fl.q > 0 && <span className="chip q">{fl.q} questionable</span>}
                 {fl.b > 0 && <span className="chip b">{fl.b} big claim</span>}
                 <span className="pa-links">
-                    <a href={`/read/${paper.id}`} target="_blank" rel="noreferrer" title="Bilingual reading page">Read</a>
+                    <a href={withBase(`/read/${paper.id}`)} target="_blank" rel="noreferrer" title="Bilingual reading page">Read</a>
                     {paper.pdf_url && <a href={paper.pdf_url} target="_blank" rel="noopener noreferrer">PDF</a>}
                     <a href={`https://arxiv.org/abs/${paper.id}`} target="_blank" rel="noopener noreferrer">arXiv</a>
                 </span>
