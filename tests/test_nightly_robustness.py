@@ -137,13 +137,72 @@ async def test_backlog_is_reported(engine, monkeypatch):
 
 
 def test_restart_marks_running_readings_failed(engine):
+    _add(engine, "2611.00001", "SCORED", reason={"pipeline": "verdict"})
+    _add(engine, "2611.00003", "SCORED", reason={"pipeline": "verdict"})
     with Session(engine) as s:
         s.add(PaperReading(paper_id="2611.00001", status="RUNNING"))
         s.add(PaperReading(paper_id="2611.00002", status="DONE"))
+        s.add(PaperReading(paper_id="2611.00003", status="PREPARING"))
         s.commit()
-    assert verdict_pipeline.reset_interrupted() == 1
+    assert verdict_pipeline.reset_interrupted() == 2
     assert verdict_pipeline.get_reading("2611.00001")["status"] == "ERROR"
     assert verdict_pipeline.get_reading("2611.00002")["status"] == "DONE"
+    r3 = verdict_pipeline.get_reading("2611.00003")
+    assert r3["status"] == "ERROR" and "prepare" in r3["error"]
+    with Session(engine) as s:
+        # RUNNING interrupted by restart does not burn deep_failures; PREPARING crash does
+        assert verdict_pipeline.deep_failures(s.get(Paper, "2611.00001")) == 0
+        assert verdict_pipeline.deep_failures(s.get(Paper, "2611.00003")) == 1
+
+
+async def test_deep_read_chunks_large_backlog(engine, monkeypatch):
+    from src.services import reading_service
+    papers = []
+    for i in range(5):
+        pid = f"2611.1000{i}"
+        _add(engine, pid, "SCORED", reason={"pipeline": "verdict", "stage2": {"verdict": "worth_reading"}})
+    with Session(engine) as s:
+        papers = s.exec(select(Paper).order_by(Paper.id)).all()
+
+    async def no_units(pid, pdf_url=None):
+        return None
+    monkeypatch.setattr(reading_service, "fetch_units", no_units)
+
+    batch_sizes = []
+
+    class _FakeRunner:
+        async def run(self, reqs, log=None, batch=None):
+            batch_sizes.append(len(reqs))
+            return {
+                r.key: claude_runner.ClaudeResult(
+                    key=r.key,
+                    data={"verdict": "worth_reading", "verdict_change_reason": "", "relevance": 4,
+                          "novelty": 4, "evidence": 4, "reusability": 4, "one_line_reason": "ok",
+                          "tldr": "short", "notes": []},
+                )
+                for r in reqs
+            }
+
+    out = await verdict_pipeline.deep_read(papers, _FakeRunner(), final=True, chunk_size=2)
+    assert len(out) == 5
+    assert batch_sizes == [2, 2, 1]
+    assert all(v == "SUMMARIZED" for v in _statuses(engine).values())
+
+
+def test_lines_skips_embedded_images():
+    import pymupdf
+    from src.services import reading_service
+    seen_flags = []
+
+    class _FakePage:
+        def get_text(self, mode, flags=None):
+            seen_flags.append((mode, flags))
+            return {"blocks": [{"lines": [{"bbox": (0, 0, 10, 10), "spans": [{"text": "Hi", "font": "F", "size": 10.0}]}]}]}
+
+    lines = reading_service._lines(_FakePage())
+    assert len(lines) == 1
+    assert seen_flags[0][0] == "dict"
+    assert (seen_flags[0][1] & pymupdf.TEXT_PRESERVE_IMAGES) == 0
 
 
 async def test_lark_error_code_is_a_failure(monkeypatch):

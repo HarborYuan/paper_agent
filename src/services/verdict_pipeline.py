@@ -39,6 +39,7 @@ FULLTEXT_CONCURRENCY = 4
 VERDICTS = ["must_read", "worth_reading", "skim", "skip"]
 PUSH_VERDICTS = ("must_read", "worth_reading")
 DEEP_MAX_FAILURES = 2      # after this many failed deep reads a paper is left to an on-demand read
+DEEP_READ_CHUNK_SIZE = 20  # prepare + submit deep reads in bounded chunks to cap RAM and checkpoint progress
 MAX_READING_UNITS = 400    # longer papers (huge tech reports) get a full-text read without the side-by-side guide
 TRANSLATED_KINDS = ("para", "figure", "table")
 BANDS = {"must_read": (92, 99), "worth_reading": (85, 91), "skim": (60, 84), "skip": (20, 59)}
@@ -318,18 +319,39 @@ def _apply_review(p: Paper, d: dict, text: Optional[str], model: str, cand: dict
 
 
 async def deep_read(papers: List[Paper], runner: ClaudeRunner, log=None, batch=None,
-                    final: bool = True) -> Dict[str, dict]:
+                    final: bool = True, chunk_size: int = DEEP_READ_CHUNK_SIZE) -> Dict[str, dict]:
     """
     Full read + translation. With final=True (pipeline) the deep verdict sets the final score and
     status (SUMMARIZED when it clears SCORE_THRESHOLD); with final=False (on-demand) only the
     reading, summary and score_reason["deep"] are written.
+
+    Processes `papers` in bounded chunks so peak RAM stays flat and completed papers are committed
+    between chunks instead of lost if the container restarts mid-backlog.
     """
+    if not papers:
+        return {}
+    step = max(1, int(chunk_size or DEEP_READ_CHUNK_SIZE))
+    out: Dict[str, dict] = {}
+    total_chunks = (len(papers) + step - 1) // step
+    for idx in range(0, len(papers), step):
+        chunk = papers[idx:idx + step]
+        if total_chunks > 1:
+            await _say(log, f"  - Deep-read chunk {idx // step + 1}/{total_chunks} ({len(chunk)} paper(s))...")
+        out.update(await _deep_read_chunk(chunk, runner, log=log, batch=batch, final=final))
+    return out
+
+
+async def _deep_read_chunk(papers: List[Paper], runner: ClaudeRunner, log=None, batch=None,
+                           final: bool = True) -> Dict[str, dict]:
     cfg = get_llm_config()
     model = cfg.summary_model
     reqs, ctx = [], {}
     for p in papers:
         rv = provisional_review(p) or {"verdict": "worth_reading", "relevance": 0, "novelty": 0, "evidence": 0,
                                        "reusability": 0, "one_line_reason": "(no provisional review)"}
+        # Record PREPARING before parsing HTML/PDF so a hard process kill (OOM / native crash) leaves
+        # a trace on the offending paper and reset_interrupted() can trip its failure counter.
+        _upsert_reading(p.id, status="PREPARING", source=None, model=model, error=None)
         try:
             units = await reading_service.fetch_units(p.id, p.pdf_url)
             if units and len(units) > MAX_READING_UNITS:
@@ -620,12 +642,29 @@ RUN_LOCK = asyncio.Lock()
 
 
 def reset_interrupted() -> int:
-    """At startup: readings left RUNNING / PENDING by a restart can never finish; mark them failed."""
+    """
+    At startup: readings left PREPARING / RUNNING / PENDING by a restart can never finish; mark them
+    failed. A paper still in PREPARING died while parsing HTML/PDF, so count it toward deep_failures
+    so a poison-pill paper moves to deep_gave_up after DEEP_MAX_FAILURES crashes instead of looping.
+    """
     with Session(engine) as s:
-        rows = s.exec(select(PaperReading).where(PaperReading.status.in_(["RUNNING", "PENDING"]))).all()
+        rows = s.exec(select(PaperReading).where(PaperReading.status.in_(["PREPARING", "RUNNING", "PENDING"]))).all()
+        crashed_prepare = [row.paper_id for row in rows if row.status == "PREPARING"]
+        now = datetime.now()
         for row in rows:
-            row.status, row.error, row.updated_at = "ERROR", "interrupted by a restart", datetime.now()
+            row.error = ("interrupted during prepare by a restart" if row.status == "PREPARING"
+                         else "interrupted by a restart")
+            row.status = "ERROR"
+            row.updated_at = now
             s.add(row)
+        for pid in crashed_prepare:
+            p = s.get(Paper, pid)
+            if p is not None:
+                reason = _reason(p)
+                reason["deep_failures"] = int(reason.get("deep_failures", 0)) + 1
+                p.score_reason = json.dumps(reason, ensure_ascii=False)
+                p.updated_at = now
+                s.add(p)
         s.commit()
     return len(rows)
 

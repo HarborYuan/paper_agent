@@ -7,6 +7,7 @@ Reading units for the deep read and the /read page.
    \\resizebox, tables containing TikZ) are cropped from the PDF by their caption and stored as WebP
    under FIGURE_DIR; every other figure keeps its arXiv URL (nothing else is stored locally).
 """
+import asyncio
 import io
 import json
 import re
@@ -21,6 +22,9 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 from src.config import settings
 
 UA = {"User-Agent": "paper-agent (https://github.com/HarborYuan/paper_agent)"}
+MAX_HTML_BYTES = 12 * 1024 * 1024
+MAX_CROP_PDF_BYTES = 50 * 1024 * 1024
+MAX_PIXMAP_DIM = 4096
 
 
 # ---------------------------------------------------------------------------- HTML -> units
@@ -174,12 +178,16 @@ def segment(html: str, base_url: str) -> List[dict]:
 
 # ---------------------------------------------------------------------------- PDF crops
 def _lines(page) -> List[dict]:
+    import pymupdf
+    # Skip embedded image extraction: default TEXTFLAGS_DICT includes TEXT_PRESERVE_IMAGES,
+    # which decodes every image on every page into RAM (>1.5 GB on image-heavy papers) even
+    # though we only inspect text spans.
+    flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
     out = []
-    for b in page.get_text("dict")["blocks"]:
+    for b in page.get_text("dict", flags=flags)["blocks"]:
         for l in b.get("lines", []):
             spans = [sp for sp in l["spans"] if sp["text"].strip()]
             if spans:
-                import pymupdf
                 text = re.sub(r"\s+", " ", "".join(sp["text"] for sp in l["spans"])).strip()
                 out.append({"r": pymupdf.Rect(l["bbox"]), "t": text,
                             "font": (spans[0]["font"], round(spans[0]["size"], 1))})
@@ -187,13 +195,24 @@ def _lines(page) -> List[dict]:
     return out
 
 
-def _doc_font(doc):
+def _doc_font(doc, page_lines: Optional[List[List[dict]]] = None):
     """The running-text font: the one carrying the most characters in the document."""
     fc = Counter()
-    for p in doc:
-        for l in _lines(p):
+    all_lines = page_lines if page_lines is not None else [_lines(p) for p in doc]
+    for lines in all_lines:
+        for l in lines:
             fc[l["font"]] += len(l["t"])
     return fc.most_common(1)[0][0] if fc else None
+
+
+def _render_clip(page, clip, scale: float = 2.5):
+    import pymupdf
+    if clip.is_empty or clip.width <= 1 or clip.height <= 1:
+        return None
+    max_side = max(clip.width, clip.height)
+    if max_side * scale > MAX_PIXMAP_DIM:
+        scale = MAX_PIXMAP_DIM / max_side
+    return page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip)
 
 
 def _is_body(line: dict, body_font) -> bool:
@@ -226,12 +245,12 @@ def _caption(lines, kind, num):
     return cap, ids
 
 
-def crop_figure(doc, label: str):
+def crop_figure(doc, label: str, page_lines: Optional[List[List[dict]]] = None):
     """Pixmap of the figure above its caption ("Figure 3"), or None."""
     import pymupdf
     kind, num = label.split()[0], label.split()[-1]
-    for page in doc:
-        lines = _lines(page)
+    for idx, page in enumerate(doc):
+        lines = page_lines[idx] if page_lines is not None else _lines(page)
         cap, _ = _caption(lines, kind, num)
         if cap is None:
             continue
@@ -251,16 +270,16 @@ def crop_figure(doc, label: str):
                     and min(l["r"].x1, region.x1 + 80) > max(l["r"].x0, region.x0 - 80):
                 region |= l["r"]
         clip = pymupdf.Rect(region.x0 - 6, region.y0 - 6, region.x1 + 6, cap.y0 - 2) & page.rect
-        return page.get_pixmap(matrix=pymupdf.Matrix(2.5, 2.5), clip=clip)
+        return _render_clip(page, clip)
     return None
 
 
-def crop_table(doc, label: str, body_font=None):
+def crop_table(doc, label: str, body_font=None, page_lines: Optional[List[List[dict]]] = None):
     """Pixmap of the table attached to its caption ("Table 2"), caption above or below; or None."""
     import pymupdf
     kind, num = label.split()[0], label.split()[-1]
-    for page in doc:
-        lines = _lines(page)
+    for idx, page in enumerate(doc):
+        lines = page_lines[idx] if page_lines is not None else _lines(page)
         cap, cap_ids = _caption(lines, kind, num)
         if cap is None:
             continue
@@ -304,7 +323,7 @@ def crop_table(doc, label: str, body_font=None):
         if region is None:
             return None
         clip = pymupdf.Rect(region.x0 - 6, region.y0 - 4, region.x1 + 6, region.y1 + 4) & page.rect
-        return page.get_pixmap(matrix=pymupdf.Matrix(2.5, 2.5), clip=clip)
+        return _render_clip(page, clip)
     return None
 
 
@@ -322,24 +341,51 @@ def crop_units(paper_id: str, units: List[dict], pdf_bytes: Optional[bytes]) -> 
         return 0
     import pymupdf
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
-    body_font = _doc_font(doc)
-    n = 0
-    for u in todo:
-        m = re.match(r"^\s*(Figure|Table)\s*([A-Z]?\d+)", u.get("caption") or "")
-        if not m:
-            continue
-        label = f"{m.group(1)} {m.group(2)}"
+    try:
+        page_lines = [_lines(p) for p in doc]
+        body_font = _doc_font(doc, page_lines=page_lines)
+        n = 0
+        for u in todo:
+            m = re.match(r"^\s*(Figure|Table)\s*([A-Z]?\d+)", u.get("caption") or "")
+            if not m:
+                continue
+            label = f"{m.group(1)} {m.group(2)}"
+            try:
+                pix = (crop_figure(doc, label, page_lines=page_lines) if u["kind"] == "figure"
+                       else crop_table(doc, label, body_font, page_lines=page_lines))
+            except Exception as e:  # a bad crop must not break the read
+                print(f"  - crop {paper_id} {label} failed: {e}")
+                pix = None
+            if pix is not None and pix.width > 40 and pix.height > 20:
+                name = f"{paper_id.replace('/', '_')}-{u['id']}.webp"
+                _save_webp(pix, Path(settings.figure_dir) / name)
+                u["crop"] = name
+                n += 1
+        return n
+    finally:
+        doc.close()
         try:
-            pix = crop_figure(doc, label) if u["kind"] == "figure" else crop_table(doc, label, body_font)
-        except Exception as e:  # a bad crop must not break the read
-            print(f"  - crop {paper_id} {label} failed: {e}")
-            pix = None
-        if pix is not None and pix.width > 40 and pix.height > 20:
-            name = f"{paper_id.replace('/', '_')}-{u['id']}.webp"
-            _save_webp(pix, Path(settings.figure_dir) / name)
-            u["crop"] = name
-            n += 1
-    return n
+            pymupdf.TOOLS.store_shrink(100)
+        except Exception:
+            pass
+
+
+async def _download_capped(client: httpx.AsyncClient, url: str, cap: int) -> tuple[Optional[bytes], Optional[str]]:
+    """Stream a GET response, aborting if it exceeds `cap` bytes. Returns (body, final_url)."""
+    async with client.stream("GET", url) as r:
+        if r.status_code != 200:
+            return None, None
+        declared = r.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > cap:
+            print(f"  - skipping {url}: {int(declared) / 1e6:.1f}MB exceeds {cap / 1e6:.0f}MB cap")
+            return None, None
+        buf = bytearray()
+        async for chunk in r.aiter_bytes():
+            buf.extend(chunk)
+            if len(buf) > cap:
+                print(f"  - skipping {url}: exceeded {cap / 1e6:.0f}MB cap mid-download")
+                return None, None
+        return bytes(buf), str(r.url)
 
 
 # ---------------------------------------------------------------------------- fetch
@@ -347,24 +393,28 @@ async def fetch_units(paper_id: str, pdf_url: Optional[str] = None) -> Optional[
     """arXiv HTML -> units, with broken figures/tables cropped from the PDF. None if no HTML version."""
     async with httpx.AsyncClient(follow_redirects=True, timeout=60, headers=UA) as c:
         try:
-            r = await c.get(f"https://arxiv.org/html/{paper_id}")
+            raw_html, final_url = await _download_capped(c, f"https://arxiv.org/html/{paper_id}", MAX_HTML_BYTES)
         except httpx.HTTPError:
             return None   # the caller falls back to the PDF text
-        if r.status_code != 200 or "ltx_document" not in r.text:
+        if not raw_html:
             return None
-        units = segment(r.text, str(r.url))
+        html_text = raw_html.decode("utf-8", "replace")
+        if "ltx_document" not in html_text:
+            return None
+        units = await asyncio.to_thread(segment, html_text, final_url or f"https://arxiv.org/html/{paper_id}")
         if not any(u["kind"] == "para" for u in units):
             return None
         if any(needs_crop(u) for u in units):
             try:
-                pr = await c.get(pdf_url or f"https://arxiv.org/pdf/{paper_id}")
-                pdf = pr.content if pr.status_code == 200 and pr.content[:4] == b"%PDF" else None
+                pdf_raw, _ = await _download_capped(c, pdf_url or f"https://arxiv.org/pdf/{paper_id}", MAX_CROP_PDF_BYTES)
+                pdf = pdf_raw if pdf_raw and pdf_raw[:4] == b"%PDF" else None
             except httpx.HTTPError:
                 pdf = None
-            try:
-                crop_units(paper_id, units, pdf)
-            except Exception as e:  # an unreadable PDF leaves the HTML figures as they are
-                print(f"  - crops for {paper_id} failed: {e}")
+            if pdf:
+                try:
+                    await asyncio.to_thread(crop_units, paper_id, units, pdf)
+                except Exception as e:  # an unreadable PDF leaves the HTML figures as they are
+                    print(f"  - crops for {paper_id} failed: {e}")
     return units
 
 

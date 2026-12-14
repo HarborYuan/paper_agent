@@ -42,8 +42,12 @@ async def score_papers(papers: List[Paper], log=None) -> Dict[str, int]:
         chosen = verdict_pipeline.select_for_deep(pending_deep, cap)
         if chosen:
             await log(f"Deep-reading {len(chosen)} of {len(pending_deep)} paper(s) left from earlier runs...")
-            done = await verdict_pipeline.deep_read(chosen, runner, log, final=True)
-            stats["deep_read"] = stats.get("deep_read", 0) + len(done)
+            try:
+                done = await verdict_pipeline.deep_read(chosen, runner, log, final=True)
+                stats["deep_read"] = stats.get("deep_read", 0) + len(done)
+            except Exception as e:
+                # Never let an unexpected error on historical backlog block notifying today's SUMMARIZED papers.
+                await log(f"Backlog deep-read stopped with an error: {type(e).__name__}: {e}")
     return stats
 
 
