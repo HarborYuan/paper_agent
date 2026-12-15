@@ -77,11 +77,14 @@ def create(name: str, description: str = "", keywords: Optional[List[str]] = Non
 
 def update(key, name: Optional[str] = None, description: Optional[str] = None,
            keywords: Optional[List[str]] = None, active: Optional[bool] = None) -> Optional[dict]:
-    p = resolve(key)
-    if p is None:
+    found = resolve(key)
+    if found is None:
         return None
+    pid = found.id
     with Session(engine) as s:
-        p = s.get(Project, p.id)
+        p = s.get(Project, pid)
+        if p is None:
+            return None
         if name is not None and name.strip() and name.strip() != p.name:
             if resolve(name.strip()):
                 raise ValueError(f"project '{name}' already exists")
@@ -95,7 +98,7 @@ def update(key, name: Optional[str] = None, description: Optional[str] = None,
         p.updated_at = datetime.now()
         s.add(p)
         s.commit()
-    return get(p.id)
+    return get(pid)
 
 
 def delete(key) -> bool:
