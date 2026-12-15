@@ -70,6 +70,42 @@ def test_user_score_endpoint(client, session):
     response = client.patch("/api/papers/test.123/score", params={"score": 101})
     assert response.status_code == 400
 
+
+def test_user_score_preserves_verdict_reason_and_summarized_status(client, session):
+    import json
+    original_reason = {
+        "pipeline": "verdict",
+        "stage1": {"relevance": 5},
+        "stage2": {"verdict": "must_read", "score": 95},
+        "deep": {"verdict": "must_read", "score": 96, "one_line_reason": "Strong paper"},
+    }
+    paper = Paper(
+        id="2612.99999",
+        title="Deep Read Paper",
+        authors="[]",
+        summary_generic="Summary",
+        published_at=datetime(2026, 12, 10),
+        category_primary="cs.CV",
+        all_categories='["cs.CV"]',
+        pdf_url="https://arxiv.org/pdf/2612.99999",
+        status="SUMMARIZED",
+        score=96,
+        score_reason=json.dumps(original_reason),
+    )
+    session.add(paper)
+    session.commit()
+
+    response = client.patch("/api/papers/2612.99999/score", params={"score": 92})
+    assert response.status_code == 200
+    session.refresh(paper)
+    assert paper.user_score == 92
+    assert paper.score == 92
+    assert paper.status == "SUMMARIZED"
+    parsed = json.loads(paper.score_reason)
+    assert parsed["deep"]["verdict"] == "must_read"
+    assert parsed["stage2"]["score"] == 95
+    assert parsed["user"]["score"] == 92
+
 @pytest.mark.asyncio
 async def test_pipeline_skips_user_scored_papers():
     """User-scored papers are never sent to the model (no request is built for them)."""

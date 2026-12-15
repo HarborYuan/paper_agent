@@ -710,11 +710,12 @@ async def resummarize_paper(paper_id: str, background_tasks: BackgroundTasks, se
     return {"message": f"Re-summarization started for paper {paper_id}"}
 
 
-@api.patch("/papers/{paper_id}/score")
+@api.patch("/papers/{paper_id:path}/score")
 async def update_paper_score(paper_id: str, score: int, session: Session = Depends(get_session)):
     """
     Manually set a score for a paper.
-    This score takes precedence over AI scoring and prevents future AI re-scoring.
+    This score takes precedence over AI scoring and prevents future AI re-scoring,
+    while preserving any existing verdict JSON in score_reason and SUMMARIZED/PUSHED status.
     """
     if score < 0 or score > 100:
         raise HTTPException(status_code=400, detail="Score must be between 0 and 100")
@@ -724,14 +725,23 @@ async def update_paper_score(paper_id: str, score: int, session: Session = Depen
         raise HTTPException(status_code=404, detail="Paper not found")
 
     paper.user_score = score
-    paper.score = score # Update main score column for sorting/filtering
-    paper.score_reason = "User assigned score"
-    paper.status = "SCORED" # Ensure it shows up as scored
-    
+    paper.score = score  # Update main score column for sorting/filtering
+    try:
+        reason = json.loads(paper.score_reason) if paper.score_reason else {}
+        if not isinstance(reason, dict):
+            reason = {}
+    except (json.JSONDecodeError, TypeError):
+        reason = {}
+    reason["user"] = {"score": score, "updated_at": datetime.now().isoformat()}
+    paper.score_reason = json.dumps(reason, ensure_ascii=False)
+    if paper.status not in ("SUMMARIZED", "PUSHED"):
+        paper.status = "SCORED"
+    paper.updated_at = datetime.now()
+
     session.add(paper)
     session.commit()
     session.refresh(paper)
-    
+
     return paper
 
 
