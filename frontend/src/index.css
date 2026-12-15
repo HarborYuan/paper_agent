@@ -7,18 +7,34 @@
 }
 
 :root {
-  font-family: Inter, system-ui, Avenir, Helvetica, Arial, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
   line-height: 1.5;
   font-weight: 400;
 
   color-scheme: light dark;
-  color: rgba(255, 255, 255, 0.87);
-  background-color: #0f172a; /* Slate 900 */
+  background-color: #f7f6f2;
 
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  background-color: #121212;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  background-color: #f7f6f2;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    background-color: #121212;
+  }
 }
 
 body {
@@ -27,20 +43,21 @@ body {
   min-height: 100vh;
 }
 
-/* Custom Scrollbar */
+/* Subtle warm-ink scrollbar */
 ::-webkit-scrollbar {
   width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0f172a; 
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #334155; 
+  background: rgba(128, 128, 120, 0.35);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #475569; 
+  background: rgba(128, 128, 120, 0.55);
 }

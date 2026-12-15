@@ -42,6 +42,8 @@ KATEX = """<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/K
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/contrib/auto-render.min.js"
  onload="renderMathInElement(document.body,{delimiters:[{left:'$$',right:'$$',display:true},{left:'$',right:'$',display:false}],throwOnError:false})"></script>"""
 
+THEME_SYNC_JS = """<script>(function(){try{var p=new URLSearchParams(location.search).get('theme');var s=p||(window.self!==window.top?sessionStorage.getItem('pa_embed_theme'):'');if(s==='dark'||s==='light'){document.documentElement.dataset.theme=s;if(p)sessionStorage.setItem('pa_embed_theme',p);}}catch(e){}window.addEventListener('message',function(ev){if(ev.origin!==location.origin)return;var d=ev.data;if(d&&d.type==='pa:theme'&&(d.theme==='dark'||d.theme==='light')){document.documentElement.dataset.theme=d.theme;try{sessionStorage.setItem('pa_embed_theme',d.theme);}catch(e){}}});})();</script>"""
+
 CSS = """
 :root{--bg:#f7f6f2;--paper:#fffefb;--fg:#1f1f1d;--muted:#75746e;--line:#e6e3da;--soft:#f0eee7;--accent:#2b59c3;
 --q:#c2410c;--qbg:#fde7d9;--b:#7c3aed;--bbg:#ede4fd;--good:#17803d;--warn:#a16207;--bad:#b91c1c;--zh:#fbfaf6}
@@ -279,7 +281,7 @@ def render(paper, reading: Optional[dict], fig_base: Optional[str] = None, base_
     flagsum = f"<div class='flagsum'><b>{len(flags_all)} flags</b>(Questionable {nq} · Big claim {len(flags_all) - nq}){links}</div>" if flags_all else ""
     change = f"<div class='d'>Revised: {e(deep.get('verdict_change_reason'))}</div>" if deep.get("verdict_change_reason") else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{e(paper.title[:80])}</title><style>{CSS}</style>{KATEX}</head><body>
+<title>{e(paper.title[:80])}</title>{THEME_SYNC_JS}<style>{CSS}</style>{KATEX}</head><body>
 <input class="mode" type="radio" name="m" id="m-bi" checked><input class="mode" type="radio" name="m" id="m-zh"><input class="mode" type="radio" name="m" id="m-en">
 <div class="top"><div class="in"><a href="{prefix}/paper/{e(paper.id)}">← Paper</a><span class="crumb">{e(paper.title)}</span>
 <span class="seg"><label for="m-bi">Bilingual</label><label for="m-zh">Chinese</label><label for="m-en">English</label></span></div></div>
@@ -356,7 +358,7 @@ def render_picks(days: List[tuple], readings: Dict[str, dict], projects: Dict[st
     pager = "<div class='pager'>" + (f"<a href='{prefix}/picks?date={prev_date}'>← Earlier</a>" if prev_date else "<span></span>") \
         + (f"<a href='{prefix}/picks?date={next_date}'>Later →</a>" if next_date else "<span></span>") + "</div>"
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{e(title)}</title><style>{CSS}{PICKS_CSS}</style></head><body>
+<title>{e(title)}</title>{THEME_SYNC_JS}<style>{CSS}{PICKS_CSS}</style></head><body>
 <div class="top"><div class="in"><a href="{prefix or '/'}">← Digest</a><span class="crumb">{e(title)}</span><a href="{prefix}/projects">Projects</a></div></div>
 <main style="max-width:900px">
 <div class="hero"><h1>Daily Picks</h1><div class="kicker">Must Read and Worth Reading papers by publication date · open one for the bilingual reading page</div></div>
