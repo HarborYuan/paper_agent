@@ -281,24 +281,20 @@ export default function Settings() {
 
                         {/* Hot lane */}
                         <Card icon={<Flame size={18} />} title="Hot papers">
-                            <p className="pa-help">Popular papers from Hugging Face Daily Papers get their own section in the digest — relevant or not — each pushed once.</p>
+                            <p className="pa-help">Popular papers from Hugging Face Daily Papers are added to the library and scored like any other paper, even outside the fetched categories.</p>
                             <Grid>
-                                {F('HOT_ENABLED', { label: 'Hot section' })}
-                                {F('HOT_MAX_PER_RUN', { label: 'Papers per digest' })}
+                                {F('HOT_ENABLED', { label: 'Hot lane' })}
                                 {F('HOT_MIN_UPVOTES', { label: 'Minimum upvotes' })}
                                 {F('HOT_MIN_STARS', { label: 'or minimum GitHub stars' })}
                                 {F('HOT_LOOKBACK_DAYS', { label: 'Look back (days)' })}
-                                {F('HOT_WEB_SEARCH', { label: 'Web search for discussion' })}
                             </Grid>
                         </Card>
 
                         {/* Delivery */}
-                        <Card icon={<Send size={18} />} title="Schedule & notifications">
+                        <Card icon={<Send size={18} />} title="Schedule">
                             <Grid>
                                 {F('ENABLE_AUTO_UPDATE')}
                                 {F('AUTO_UPDATE_TIME')}
-                                {F('LARK_WEBHOOK_URL')}
-                                {F('PUBLIC_BASE_URL')}
                             </Grid>
                             {allSettings.scheduler?.next_run_time && (
                                 <p className="pa-help foot"><Clock size={12} /> Next scheduled run: <code>{new Date(allSettings.scheduler.next_run_time).toLocaleString()}</code></p>

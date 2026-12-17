@@ -1,4 +1,4 @@
-"""An arXiv API outage must reach Lark instead of masquerading as a quiet day."""
+"""An arXiv API outage must be logged as such instead of masquerading as a quiet day."""
 import asyncio
 from datetime import datetime
 
@@ -6,7 +6,6 @@ import pytest
 from sqlmodel import SQLModel, Session, StaticPool, create_engine
 
 import src.services.arxiv as arxiv
-import src.services.notifier as notifier_mod
 import src.worker as worker
 from src.models import Paper
 from src.services.arxiv import ArxivAPIError
@@ -88,7 +87,7 @@ def test_fetch_metadata_parses_comment(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# run_worker: alert on outage, no "taking a break" message
+# run_worker: outage is logged, not reported as a quiet day
 # ---------------------------------------------------------------------------
 class _FailingFetcher:
     def __init__(self, categories=None):
@@ -104,19 +103,6 @@ class _FailingFetcher:
         pass
 
 
-class _Notifier:
-    def __init__(self):
-        self.sent = []
-
-    async def send_message(self, msg, title=None):
-        self.sent.append((title, msg))
-        return True
-
-    async def send_messages(self, msgs):
-        self.sent.extend(msgs)
-        return True
-
-
 def _engine_with(status=None):
     engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     SQLModel.metadata.create_all(engine)
@@ -129,11 +115,9 @@ def _engine_with(status=None):
     return engine
 
 
-def _patch(monkeypatch, engine, notifier):
+def _patch(monkeypatch, engine):
     monkeypatch.setattr(worker, "engine", engine)
     monkeypatch.setattr(worker, "ArxivFetcher", _FailingFetcher)
-    monkeypatch.setattr(worker, "get_notifier", lambda: notifier)
-    monkeypatch.setattr(notifier_mod, "get_notifier", lambda: notifier)
     monkeypatch.setattr(worker.settings, "HOT_ENABLED", False)
 
     async def _no_embed(*a, **kw):
@@ -141,21 +125,23 @@ def _patch(monkeypatch, engine, notifier):
     monkeypatch.setattr(worker, "embed_new_papers", _no_embed)
     monkeypatch.setattr(worker.settings, "ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setattr("src.database.engine", engine)
+    logs = []
+
+    async def _log(msg):
+        logs.append(msg)
+    monkeypatch.setattr(worker.logger, "log", _log)
+    return logs
 
 
-def test_outage_alerts_lark_instead_of_rest_day(monkeypatch):
-    n = _Notifier()
-    _patch(monkeypatch, _engine_with("PUSHED"), n)
+def test_outage_is_logged_not_a_rest_day(monkeypatch):
+    logs = _patch(monkeypatch, _engine_with("PUSHED"))
     asyncio.run(worker.run_worker())
-    assert len(n.sent) == 1
-    title, msg = n.sent[0]
-    assert "arXiv API" in title and "HTTP 503" in msg
-    assert "Taking a break" not in msg
+    assert any("arXiv fetch failed" in m and "HTTP 503" in m for m in logs)
+    assert not any("No new papers" in m for m in logs)
 
 
 def test_outage_still_processes_pending_papers(monkeypatch):
-    n = _Notifier()
-    _patch(monkeypatch, _engine_with("NEW"), n)
+    logs = _patch(monkeypatch, _engine_with("NEW"))
     scored = []
 
     async def _score(papers, log=None):
@@ -166,7 +152,7 @@ def test_outage_still_processes_pending_papers(monkeypatch):
     monkeypatch.setattr(worker, "score_papers", _score)
     asyncio.run(worker.run_worker())
     assert scored == ["2501.00001"]
-    assert "arXiv API" in (n.sent[0][0] or "")
+    assert any("arXiv fetch failed" in m for m in logs)
 
 
 # ---------------------------------------------------------------------------

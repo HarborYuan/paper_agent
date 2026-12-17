@@ -151,14 +151,14 @@ def test_settings_endpoints(client, env_file):
     assert "sk-or-test-secret-1234" not in r.text
     assert "scheduler" in data
 
-    r = client.put("/api/settings", json={"values": {"DEEP_READ_MAX_PER_RUN": 9, "LARK_WEBHOOK_URL": "https://hook.example/abc"}})
+    r = client.put("/api/settings", json={"values": {"DEEP_READ_MAX_PER_RUN": 9, "ANTHROPIC_API_KEY": "sk-ant-new-abcd"}})
     assert r.status_code == 200, r.text
     data = r.json()
     assert data["applied"]["DEEP_READ_MAX_PER_RUN"] == "9"
-    assert data["applied"]["LARK_WEBHOOK_URL"] == "(updated)"
-    assert "hook.example" not in json.dumps(data["fields"])
-    lark = next(f for f in data["fields"] if f["key"] == "LARK_WEBHOOK_URL")
-    assert lark["configured"] is True
+    assert data["applied"]["ANTHROPIC_API_KEY"] == "(updated)"
+    assert "sk-ant-new-abcd" not in json.dumps(data["fields"])
+    key = next(f for f in data["fields"] if f["key"] == "ANTHROPIC_API_KEY")
+    assert key["configured"] is True
 
     assert client.put("/api/settings", json={"values": {"DEEP_READ_MAX_PER_RUN": 500}}).status_code == 400
 
@@ -178,3 +178,20 @@ def test_schedule_change_reloads_scheduler(client, env_file, monkeypatch):
     reload_mock.assert_awaited_once()
     client.put("/api/settings", json={"values": {"SUMMARY_LANGUAGE": "EN"}})
     assert reload_mock.await_count == 1   # not called for unrelated keys
+
+
+def test_stale_lark_keys_in_env_file_are_harmless(client, env_file):
+    """Lark was retired in 2.1.11: old keys left in /config/.env are ignored and kept untouched."""
+    from src.config import Settings
+    env_file.write_text(env_file.read_text() + 'LARK_WEBHOOK_URL="https://hook.example/abc"\n'
+                        'PUBLIC_BASE_URL="http://nas:8000"\nHOT_MAX_PER_RUN=5\n')
+    loaded = Settings(_env_file=str(env_file))
+    assert not hasattr(loaded, "LARK_WEBHOOK_URL") and not hasattr(loaded, "PUBLIC_BASE_URL")
+    r = client.get("/api/settings")
+    assert r.status_code == 200
+    keys = {f["key"] for f in r.json()["fields"]}
+    assert not keys & {"LARK_WEBHOOK_URL", "PUBLIC_BASE_URL"}
+    assert "hook.example" not in r.text
+    assert client.put("/api/settings", json={"values": {"DEEP_READ_MAX_PER_RUN": 7}}).status_code == 200
+    assert dotenv_values(env_file)["LARK_WEBHOOK_URL"] == "https://hook.example/abc"   # left as it was
+    assert client.put("/api/settings", json={"values": {"LARK_WEBHOOK_URL": "x"}}).status_code == 400

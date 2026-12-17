@@ -1,3 +1,4 @@
+"""Lark was retired in 2.1.11: a single-paper run ends in SUMMARIZED and sends nothing."""
 import asyncio
 from datetime import datetime
 
@@ -6,15 +7,6 @@ from sqlmodel import SQLModel, Session, StaticPool, create_engine
 
 import src.worker as worker
 from src.models import Paper
-
-
-class _RecordingNotifier:
-    def __init__(self):
-        self.sent = []
-
-    async def send_message(self, msg):
-        self.sent.append(msg)
-        return True
 
 
 def _make_engine():
@@ -55,30 +47,25 @@ def _key(monkeypatch):
     monkeypatch.setattr(worker.settings, "ANTHROPIC_API_KEY", "test-key")
 
 
-def test_notify_false_skips_push(monkeypatch):
+def test_no_notifier_left():
+    import importlib.util
+    assert importlib.util.find_spec("src.services.notifier") is None
+    assert not hasattr(worker, "get_notifier")
+
+
+def test_single_paper_stays_summarized(monkeypatch):
     engine = _make_engine()
     pid = _insert_paper(engine)
     monkeypatch.setattr(worker, "engine", engine)
-    monkeypatch.setattr(worker, "get_notifier", lambda: (_ for _ in ()).throw(AssertionError("notifier requested")))
 
-    asyncio.run(worker.process_single_paper(pid, notify=False))
+    async def _no_embed(*a, **kw):
+        return 0
+    monkeypatch.setattr(worker, "embed_new_papers", _no_embed)
+
+    asyncio.run(worker.process_single_paper(pid))
 
     with Session(engine) as session:
-        assert session.get(Paper, pid).status == "SUMMARIZED"  # left for the batched digest
-
-
-def test_notify_true_pushes(monkeypatch):
-    engine = _make_engine()
-    pid = _insert_paper(engine)
-    notifier = _RecordingNotifier()
-    monkeypatch.setattr(worker, "engine", engine)
-    monkeypatch.setattr(worker, "get_notifier", lambda: notifier)
-
-    asyncio.run(worker.process_single_paper(pid, notify=True))
-
-    assert len(notifier.sent) == 1
-    with Session(engine) as session:
-        assert session.get(Paper, pid).status == "PUSHED"
+        assert session.get(Paper, pid).status == "SUMMARIZED"   # terminal: nothing moves it to PUSHED
 
 
 def test_scored_paper_gets_its_deep_read(monkeypatch):
@@ -92,10 +79,9 @@ def test_scored_paper_gets_its_deep_read(monkeypatch):
         called.extend(p.id for p in papers)
         return {}
     monkeypatch.setattr(worker, "engine", engine)
-    monkeypatch.setattr(worker, "get_notifier", lambda: None)
     monkeypatch.setattr(verdict_pipeline, "deep_read", _deep)
 
-    asyncio.run(worker.process_single_paper(pid, notify=False))
+    asyncio.run(worker.process_single_paper(pid))
 
     assert called == [pid]
 
@@ -105,7 +91,22 @@ def test_no_key_does_nothing(monkeypatch):
     pid = _insert_paper(engine, status="NEW")
     monkeypatch.setattr(worker, "engine", engine)
     monkeypatch.setattr(worker.settings, "ANTHROPIC_API_KEY", None)
-    monkeypatch.setattr(worker, "get_notifier", lambda: (_ for _ in ()).throw(AssertionError("notifier requested")))
     asyncio.run(worker.process_single_paper(pid))
     with Session(engine) as session:
         assert session.get(Paper, pid).status == "NEW"
+
+
+def test_add_paper_still_accepts_push_flag(client, session, monkeypatch):
+    """Older clients still send `push`; it is accepted and ignored."""
+    import src.main as main_mod
+    calls = []
+
+    async def _single(*args):
+        calls.append(args)
+    monkeypatch.setattr(main_mod, "process_single_paper", _single)
+    session.add(Paper(id="2501.00009", title="T", authors='["A"]', summary_generic="a", published_at=datetime(2026, 1, 1),
+                      updated_at=datetime(2026, 1, 1), category_primary="cs.CV", all_categories='["cs.CV"]',
+                      pdf_url="", status="NEW"))
+    session.commit()
+    r = client.post("/api/papers/add", json={"input": "2501.00009", "push": True})
+    assert r.status_code == 200 and calls == [("2501.00009", False)]

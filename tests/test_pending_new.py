@@ -7,6 +7,7 @@ the scoring step ever runs.
 import asyncio
 from datetime import datetime
 
+import pytest
 from sqlmodel import SQLModel, Session, StaticPool, create_engine
 
 import src.worker as worker
@@ -74,38 +75,38 @@ def _base_patches(monkeypatch, engine, scored):
     monkeypatch.setattr("src.database.engine", engine)
 
 
+def _capture_logs(monkeypatch):
+    logs = []
+
+    async def _log(msg):
+        logs.append(msg)
+    monkeypatch.setattr(worker.logger, "log", _log)
+    return logs
+
+
 def test_pending_new_is_scored_when_fetch_is_empty(monkeypatch):
     engine = _make_engine()
     _insert(engine, "2501.00001", "NEW")
     scored = []
     _base_patches(monkeypatch, engine, scored)
-    monkeypatch.setattr(worker, "get_notifier", lambda: None)
 
     asyncio.run(worker.run_worker())
 
     assert scored == ["2501.00001"]
 
 
-def test_rest_day_when_nothing_new_and_nothing_pending(monkeypatch):
+@pytest.mark.parametrize("status", ["PUSHED", "SUMMARIZED"])
+def test_rest_day_when_nothing_new_and_nothing_pending(monkeypatch, status):
+    """SUMMARIZED is terminal now: papers sitting in it are not pending work."""
     engine = _make_engine()
-    _insert(engine, "2501.00002", "PUSHED")
+    _insert(engine, "2501.00002", status)
     scored = []
     _base_patches(monkeypatch, engine, scored)
-
-    sent = []
-
-    class _Notifier:
-        async def send_message(self, msg):
-            sent.append(msg)
-            return True
-
-        async def send_messages(self, msgs):
-            sent.extend(msgs)
-            return True
-
-    monkeypatch.setattr(worker, "get_notifier", lambda: _Notifier())
+    logs = _capture_logs(monkeypatch)
 
     asyncio.run(worker.run_worker())
 
     assert scored == []
-    assert len(sent) == 1 and "No new papers" in sent[0]
+    assert any("No new papers" in m for m in logs)
+    with Session(engine) as session:
+        assert session.get(Paper, "2501.00002").status == status

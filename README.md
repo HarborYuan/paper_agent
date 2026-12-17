@@ -23,13 +23,12 @@
 | 📖 **Bilingual reading page** | `/read/<id>`: the paper paragraph by paragraph — original English on the left, a Chinese gist and full translation on the right; questionable / big claims highlighted in the original with the reason; figures inline (broken TikZ figures and scaled tables cropped from the PDF) |
 | ⭐ **Daily Picks** | `/picks`: Must Read / Worth Reading papers by day, with TL;DR, claim flags and project tags |
 | 📁 **Projects** | Named collections of papers (web page + MCP). New papers are recalled for each project by embedding similarity to its seed papers and description and by the screen model; the reviewer confirms each match |
-| 🔥 **Hot papers** | Popular papers from Hugging Face Daily Papers (upvotes / GitHub stars) get their own digest section, relevant or not, each pushed once |
+| 🔥 **Hot papers** | Popular papers from Hugging Face Daily Papers (upvotes / GitHub stars) are added to the library even outside the fetched categories, then scored like every other paper |
 | 💳 **Claude API or OpenRouter** | Chat models through the Claude API (Message Batches API at 50% off, prompt caching) or through OpenRouter (real time); a per-cycle budget cap trims or skips stages once it is used up |
-| ⚙️ **Everything editable in the UI** | All `.env` keys (keys, models, budget, categories, schedule, profile, Lark webhook) edited from Settings, written back to the env file and hot-applied — secrets never leave the server |
+| ⚙️ **Everything editable in the UI** | All `.env` keys (keys, models, budget, categories, schedule, profile) edited from Settings, written back to the env file and hot-applied — secrets never leave the server |
 | 🤝 **MCP server for agents** | `mcp_server/` exposes the instance to Claude Code & co.: semantic search, recent papers, people-of-interest lookup, paper details / full text, deep reads, projects, BibTeX, and write-back of scores and important people |
 | 🔎 **Semantic search & related papers** | Title+abstract embeddings (voyage-4 via OpenRouter, 512-d), generated on ingestion and caught up every night: describe what you want instead of guessing title words; every paper page lists its nearest neighbours |
 | 📚 **BibTeX library** | Citation entries for any arXiv paper (paper-page button / API / MCP): `@inproceedings{booktitle}` for conferences, `@article{journal}` for journals and preprints. Agent-driven — the server never guesses venues; the agent verifies unchecked entries (arXiv comment hints, DBLP, OpenReview, ...) and writes the verdict back once, so it is never looked up again. Can sync a whole pasted `.bib`. Cite keys never change |
-| 📬 **Notifications** | Pushes daily digest to Lark (飞书) via webhook; an arXiv API outage (errors / empty feed after retries) is pushed as an alert instead of a misleading "no new papers" |
 | 🌐 **Web UI** | Light and dark themes in one serif look across the home, paper, author, Picks, reading, Projects and Settings pages; the home page loads one publication day at a time as you scroll |
 | 🎚️ **Adjustable Threshold** | Filter papers by score with a live slider |
 | 🔄 **On-demand deep read** | Deep-read any paper from its page or over MCP |
@@ -45,6 +44,7 @@ Names are reserved for feature milestones; patch releases intentionally have no 
 
 | Version | Name | Highlights |
 |---------|------|------------|
+| **2.1.11** | — | **Lark notifications retired.** No digest, scoring summary, "still to do", hot section, single-paper or alert messages are sent any more; `LARK_WEBHOOK_URL` and `PUBLIC_BASE_URL` removed (stale values in `/config/.env` are ignored). `SUMMARIZED` is now the final status of a paper that clears the threshold; `PUSHED` stays as a legacy value that every view treats like `SUMMARIZED`. arXiv outages and run crashes are written to the log; the hot lane only adds popular papers to the library |
 | **2.1.0** | *UI Update* | Home page rebuilt in the look of the reading and Picks pages (serif headings, paper cards with verdict pills, light / dark), and made fast: one call per publication day (`GET /api/papers/feed`) with light card records — no full text, only the papers above the score filter, days without any skipped on the server — instead of every paper of the day with its full text (a busy day was ~12 MB); index on `paper.published_at` (migration 006). Every author on the reading page; wherever a list is still shortened (home cards, Picks, the Lark digest) the last author stays visible (`A, B, C, D, … +N, Z`). Author names link to the author page on the home cards, the paper page, the reading page and Picks (Picks cards restructured so links never nest). Fixed: names with an apostrophe broke the author list on the paper page |
 | **2.0.0** | *Pipeline Update* | **Breaking.** Scoring rebuilt on Claude: screen (relevance tier) → review (verdict Must Read / Worth Reading / Skim / Skip, relevance · novelty · evidence · reusability, affiliations) → deep read (final verdict, TL;DR, paragraph gists, claim flags) + Chinese translation; verdicts map onto the 0-100 score (Worth Reading 85-91, Must Read 92-99) so filters and the push threshold keep working. Claude API with the Message Batches API and prompt caching, or OpenRouter's Anthropic-compatible endpoint (`CHAT_PROVIDER`); per-cycle spend cap (`CLAUDE_MONTHLY_BUDGET`) and a nightly deep-read cap. Bilingual reading page `/read/<id>` (arXiv HTML split into paragraphs, broken TikZ figures / scaled tables cropped from the PDF), Daily Picks `/picks`, Projects (embedding + screen recall, reviewer confirmation; web page + 7 MCP tools), hot papers from Hugging Face Daily Papers, deep-read API + MCP tools. Embeddings generated on ingestion and caught up nightly. **Removed:** the two-stage pipeline and its settings, long structured summaries (TL;DR only), daily / weekly / monthly reports, cost estimates, the legacy `OPENAI_API_KEY` / `OPENAI_BASE_URL`. Old scores, summaries and reviews are kept and reused |
 | **1.3.0** | *Bib2 Update* | `fix_bibtex` now cuts every paper entry of a pasted `.bib` down to four fields (title / author / booktitle or journal / year): published `@inproceedings` / `@article` entries lose pages, volume, publisher, doi, url, …, unpublished arXiv entries become `journal = {arXiv preprint arXiv:<id>}`, values are copied as written (`@string` macros kept), other entry kinds stay untouched; official author lists — `set_bibtex_status` takes `authors` for a published paper and from then on they replace the arXiv list in library entries and `fix_bibtex` rewrites (new `bibentry.published_authors`, migration 005); stricter venue naming in the MCP tool descriptions (bare conference abbreviations, `NIPS` up to 2017 / `NeurIPS` from 2018, no extra fields); `skills/fix-bib` — a stateless Claude Code skill that does the same one-shot fix without a server, for collaborators |
@@ -81,10 +81,10 @@ arXiv fetch ─► ① screen (Haiku, title + abstract) ─► relevance ≥ SCR
                                                          │ Must Read / Worth Reading
                                                          ▼
                ③ deep read (Sonnet, whole paper as paragraphs) ─► final verdict, TL;DR, gists, claim flags
-               + translation (Haiku)                         ─► reading page, Lark digest
+               + translation (Haiku)                         ─► reading page, home page, Picks
 ```
 
-- Score: screen = 20 × relevance; review / deep read map the verdict onto a band — Must Read 92-99, Worth Reading 85-91, Skim 60-84, Skip 20-59 (position from novelty + evidence + reusability). The digest pushes papers ≥ 85. Important authors are lifted to ≥ 90; a manual score overrides everything.
+- Score: screen = 20 × relevance; review / deep read map the verdict onto a band — Must Read 92-99, Worth Reading 85-91, Skim 60-84, Skip 20-59 (position from novelty + evidence + reusability). Papers ≥ 85 end in `SUMMARIZED` and make the picks. Important authors are lifted to ≥ 90; a manual score overrides everything.
 - Every relevance judgement follows the profile's tiers (all core items equal; analyses, benchmarks and data count like methods; agents on any platform are agents).
 - Nightly stages go through the Message Batches API (one batch per stage, 50% off; anything unfinished after `BATCH_MAX_WAIT_MINUTES` is retried in real time). On-demand deep reads run in real time.
 - `CLAUDE_MONTHLY_BUDGET` caps the estimated spend per billing cycle (`CLAUDE_BUDGET_RESET_DAY`); stages are trimmed or skipped once it is used up and the papers wait. `DEEP_READ_MAX_PER_RUN` caps deep reads per night (Must Read first).
@@ -132,9 +132,6 @@ LLM_MODEL_STAGE1="claude-haiku-5-5"     # screen
 LLM_MODEL_STAGE2="claude-sonnet-5-5"    # review
 LLM_MODEL_SUMMARY="claude-sonnet-5-5"   # deep read
 CLAUDE_MONTHLY_BUDGET=80
-
-# Optional: Lark Notification
-LARK_WEBHOOK_URL="https://open.larksuite.com/open-apis/bot/v2/hook/..."
 ```
 
 ### 3. Run
@@ -181,14 +178,12 @@ docker-compose up -d
 | `LLM_USE_BATCH` / `BATCH_MAX_WAIT_MINUTES` | Message Batches API for nightly stages / wait before real-time retry | `true` / `240` |
 | `CLAUDE_MONTHLY_BUDGET` / `CLAUDE_BUDGET_RESET_DAY` | Spend cap per billing cycle (USD) / day the cycle resets | `80` / `1` |
 | `PROJECT_SIM_THRESHOLD` | Embedding cosine for project recall | `0.74` |
-| `HOT_ENABLED` / `HOT_MIN_UPVOTES` / `HOT_MIN_STARS` / `HOT_MAX_PER_RUN` | Hot-paper section | `true` / `50` / `500` / `5` |
-| `PUBLIC_BASE_URL` | Base URL for reading-page links in Lark, e.g. `http://nas:8000` | — |
+| `HOT_ENABLED` / `HOT_MIN_UPVOTES` / `HOT_MIN_STARS` / `HOT_LOOKBACK_DAYS` | Hot lane: add popular HF Daily Papers to the library | `true` / `50` / `500` / `7` |
 | `SUMMARY_LANGUAGE` | `EN` or `CN` | `EN` |
 | `ENABLE_AUTO_UPDATE` | Daily auto-fetch | `false` |
 | `AUTO_UPDATE_TIME` | Fetch time (UTC) | `04:00` |
 | `ARXIV_CATEGORIES` | JSON list of arXiv categories to fetch | `["cs.CV","cs.CL","cs.AI"]` |
 | `USER_PROFILE` | Your research-interest prompt (drives scoring + summaries) | generic CV/MM profile |
-| `LARK_WEBHOOK_URL` | Lark (飞书) bot webhook; empty = no notifications | — |
 | `STAGE2_TEXT_CHAR_LIMIT` | Chars of paper text shown to the reviewer | `20000` |
 | `EMBEDDING_MODEL` / `EMBEDDING_DIM` | Embedding model (OpenRouter `/embeddings/models`) and dimensions (0 = native) | `voyageai/voyage-4` / `512` |
 
@@ -199,7 +194,7 @@ Everything except `PUID`/`PGID`/`DATABASE_URL` can also be edited at runtime fro
 ### Upgrading from 1.x to 2.0
 
 1. `docker compose pull && docker compose up -d`. New tables are created on first start; existing tables are unchanged.
-2. In Settings, set `ANTHROPIC_API_KEY` (or switch "Chat models via" to OpenRouter), set `PUBLIC_BASE_URL`, and `CLAUDE_BUDGET_RESET_DAY` to your billing day. Old non-Claude model ids are ignored (a warning on the Settings page says which).
+2. In Settings, set `ANTHROPIC_API_KEY` (or switch "Chat models via" to OpenRouter), and set `CLAUDE_BUDGET_RESET_DAY` to your billing day. Old non-Claude model ids are ignored (a warning on the Settings page says which).
 3. Existing papers keep their scores, summaries (the paper page shows only the TL;DR) and reviews; the reports table is no longer used. Obsolete keys left in `/config/.env` (`STAGE2_THRESHOLD`, `REPORT_*`, `OPENAI_*`, …) are ignored.
 
 ### Upgrading from 0.3.x to 0.4
@@ -213,7 +208,7 @@ Everything except `PUID`/`PGID`/`DATABASE_URL` can also be edited at runtime fro
 
 ## ⚙️ Configuration & precedence
 
-All configuration lives in one dotenv file — `/config/.env` in Docker (the volume), `./.env` in local dev — and **every key can be edited from the Settings page**. Saving rewrites only the changed keys in that file (comments, order and other keys are preserved byte-for-byte, written atomically) and hot-applies the new values, so no restart is needed — including the daily schedule, which is re-armed live. Secrets (`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `LARK_WEBHOOK_URL`) are never sent to the browser: the UI only sees *configured + last 4 chars*; leave a secret field blank to keep it, type a new value to replace it.
+All configuration lives in one dotenv file — `/config/.env` in Docker (the volume), `./.env` in local dev — and **every key can be edited from the Settings page**. Saving rewrites only the changed keys in that file (comments, order and other keys are preserved byte-for-byte, written atomically) and hot-applies the new values, so no restart is needed — including the daily schedule, which is re-armed live. Secrets (`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`) are never sent to the browser: the UI only sees *configured + last 4 chars*; leave a secret field blank to keep it, type a new value to replace it.
 
 Resolution order, highest first:
 
@@ -242,7 +237,7 @@ All endpoints are served under the **`/api`** prefix (e.g. `GET /api/papers`) so
 | `GET` | `/api/papers/{id}/reading?full=` | Deep-read status, verdict and verified claim flags (`full=true`: units, notes, translations) |
 | `POST` | `/api/papers/{id}/resummarize` | Redo the deep read |
 | `POST` / `GET` | `/api/papers/backfill-verdicts?start=&end=&deep_limit=` | Re-run the pipeline over a publication-date range in the background (Batch API, newest day first) / its progress |
-| `POST` | `/api/papers/mark-pushed?start=&end=` | Mark the summarized papers of a date range as pushed without sending; returns `{"marked": n}` |
+| `POST` | `/api/papers/mark-pushed?start=&end=` | Legacy: set `SUMMARIZED` papers of a date range to `PUSHED` (no effect on any view); returns `{"marked": n}` |
 | `GET` | `/api/pipeline/backlog` | What the pipeline still owes: deep reads to retry, given up, and queue sizes |
 | `PATCH` | `/api/papers/{id}/score?score=N` | Set a manual score (overrides AI, disables re-scoring) |
 | `POST` | `/api/papers/re-score-date?date=YYYY-MM-DD` | Re-run the pipeline on all papers of a date (Batch API) |
@@ -304,4 +299,4 @@ cd frontend && npm install && npm run dev   # Vite dev server on :5173, proxies 
 cd frontend && npm run build             # production bundle -> frontend/dist
 ```
 
-Layout: `src/main.py` (FastAPI routes), `src/worker.py` (fetch → embed → hot refresh → verdict pipeline → notify), `src/services/` (verdict_pipeline, claude_runner, claude_budget, reading_service, reading_page, project_service, hot_service, arxiv, pdf, embedding_service, notifier, settings_service, env_file, usage_service), `src/prompts/*.jinja2`, `src/migrations.py` (numbered, run automatically at startup), `frontend/src/` (React 19 + Vite + Tailwind). Docker image = `node` build stage for the frontend + `linuxserver/baseimage-alpine` + `uv`; pushing a `v*.*.*` tag publishes `harbory/paper-agent:<version>` and `:latest`, pushing `main` publishes `:dev`.
+Layout: `src/main.py` (FastAPI routes), `src/worker.py` (fetch → embed → hot refresh → verdict pipeline), `src/services/` (verdict_pipeline, claude_runner, claude_budget, reading_service, reading_page, project_service, hot_service, arxiv, pdf, embedding_service, settings_service, env_file, usage_service), `src/prompts/*.jinja2`, `src/migrations.py` (numbered, run automatically at startup), `frontend/src/` (React 19 + Vite + Tailwind). Docker image = `node` build stage for the frontend + `linuxserver/baseimage-alpine` + `uv`; pushing a `v*.*.*` tag publishes `harbory/paper-agent:<version>` and `:latest`, pushing `main` publishes `:dev`.

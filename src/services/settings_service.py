@@ -63,15 +63,11 @@ SCHEMA: List[Field] = [
           "Estimated spend cap; stages are skipped or trimmed once it is reached.", min=0, max=10000),
     Field("CLAUDE_BUDGET_RESET_DAY", "pipeline", "int", "Claude billing cycle reset day", "Day of month the included API credits refresh.", min=1, max=28),
     Field("DEEP_READ_MAX_PER_RUN", "pipeline", "int", "Max deep reads per run", "must_read first, then by score; the rest wait for the next run.", min=0, max=200),
-    Field("PUBLIC_BASE_URL", "notification", "str", "Public base URL of this app",
-          "Used for reading-page links in Lark messages, e.g. http://nas:8000. Empty = no links.", pattern=r"^(https?://.+)?$"),
     Field("PROJECT_SIM_THRESHOLD", "pipeline", "str", "Project recall: cosine threshold", "Embedding similarity for a new paper to become a project candidate (voyage-4 scale, ~0.74).", pattern=r"^0?\.\d+$"),
-    Field("HOT_ENABLED", "pipeline", "bool", "Hot lane", "Push popular papers (Hugging Face Daily Papers) in their own section."),
+    Field("HOT_ENABLED", "pipeline", "bool", "Hot lane", "Add popular papers (Hugging Face Daily Papers) to the library so they are scored, even when not fetched by category."),
     Field("HOT_MIN_UPVOTES", "pipeline", "int", "Hot: minimum HF upvotes", "", min=1, max=10000),
     Field("HOT_MIN_STARS", "pipeline", "int", "Hot: or minimum GitHub stars", "", min=1, max=1000000),
-    Field("HOT_MAX_PER_RUN", "pipeline", "int", "Hot: papers per run", "", min=0, max=50),
     Field("HOT_LOOKBACK_DAYS", "pipeline", "int", "Hot: lookback days", "", min=1, max=30),
-    Field("HOT_WEB_SEARCH", "pipeline", "bool", "Hot: web search for discussion", "One Claude web_search call per run (~$0.2). Brand-new papers often have little discussion yet."),
     Field("BATCH_MAX_WAIT_MINUTES", "pipeline", "int", "Batch: max wait before real-time retry (minutes)", "", min=5, max=1440),
     # Models / thresholds (owned by the Models card)
     Field("LLM_MODEL_STAGE1", "models", "str", "Screen model", "", owner="models"),
@@ -90,10 +86,8 @@ SCHEMA: List[Field] = [
     Field("USER_PROFILE", "profile", "text", "User profile prompt",
           "Guides scoring (relevance tiers) and the 'Relevance to Me' summary section."),
     # Schedule
-    Field("ENABLE_AUTO_UPDATE", "schedule", "bool", "Daily auto-update", "Fetch + score + summarize + notify every day."),
+    Field("ENABLE_AUTO_UPDATE", "schedule", "bool", "Daily auto-update", "Fetch + score + summarize every day."),
     Field("AUTO_UPDATE_TIME", "schedule", "str", "Auto-update time (UTC, HH:MM)", "", pattern=r"^([01]?\d|2[0-3]):[0-5]\d$"),
-    # Notification
-    Field("LARK_WEBHOOK_URL", "notification", "secret", "Lark (飞书) webhook URL", "Leave unconfigured to disable notifications."),
     # System (read-only)
     Field("DATABASE_URL", "system", "str", "Database URL", "Set by the container / deployment; not editable here.", editable=False),
     Field("DEV_COMMIT", "system", "bool", "DEV_COMMIT (force re-run all migrations)", "Developer flag; not editable here.", editable=False),
