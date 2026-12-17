@@ -30,14 +30,13 @@ class Settings(BaseSettings):
     CLAUDE_BUDGET_RESET_DAY: int = 1       # day of month the billing cycle (and the included credits) resets
     DEEP_READ_MAX_PER_RUN: int = 12        # nightly cap on deep reads (must_read first, then by score)
     PROJECT_SIM_THRESHOLD: float = 0.74    # cosine (voyage-4) for a new paper to be a project candidate
-    PUBLIC_BASE_URL: str | None = None     # e.g. http://nas:8000 — links in Lark messages to /read and /picks
-    # Hot lane: popular papers (Hugging Face Daily Papers) pushed in their own section, relevant or not
+    # Hot lane: popular papers (Hugging Face Daily Papers) are added to the library and scored like any other
     HOT_ENABLED: bool = True
     HOT_LOOKBACK_DAYS: int = 7
     HOT_MIN_UPVOTES: int = 50
     HOT_MIN_STARS: int = 500
-    HOT_MAX_PER_RUN: int = 5
-    HOT_WEB_SEARCH: bool = False           # one Claude web_search call per run (~$0.2): what people say about them
+    HOT_MAX_PER_RUN: int = 5               # only read by hot_service.pending(), which the run no longer calls
+    HOT_WEB_SEARCH: bool = False           # only read by hot_service.chatter(), which the run no longer calls
 
     # Embeddings (semantic search / related papers / topic clustering). Served through the same
     # OpenAI-compatible /embeddings endpoint (OpenRouter lists them under /embeddings/models).
@@ -46,9 +45,6 @@ class Settings(BaseSettings):
     EMBEDDING_BATCH_SIZE: int = 64
     EMBED_CATCHUP_PER_RUN: int = 5000     # nightly: embed up to this many papers still missing a vector
 
-
-    # Notification (Lark / 飞书)
-    LARK_WEBHOOK_URL: str | None = None
     ARXIV_CATEGORIES: List[str] = ["cs.CV", "cs.CL", "cs.AI"]
 
     # Language; CN / EN currently

@@ -1,4 +1,4 @@
-"""The nightly run must keep going, tell the user what it could not do, and never lose or repeat a push."""
+"""The nightly run must keep going, log what it could not do, and leave its picks in SUMMARIZED."""
 import json
 from datetime import datetime
 from types import SimpleNamespace
@@ -9,7 +9,7 @@ from sqlmodel import Session, SQLModel, StaticPool, create_engine, select
 
 import src.worker as worker
 from src.models import Paper, PaperReading
-from src.services import claude_runner, notifier as notifier_mod, project_service, verdict_pipeline
+from src.services import claude_runner, project_service, verdict_pipeline
 from src.services.claude_runner import ClaudeRequest, ClaudeRunner
 
 
@@ -22,7 +22,6 @@ def engine(monkeypatch):
     monkeypatch.setattr("src.database.engine", eng)
     monkeypatch.setattr(worker.settings, "ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setattr(worker.settings, "HOT_ENABLED", False)
-    monkeypatch.setattr(worker.settings, "PUBLIC_BASE_URL", "http://agent.local")
 
     class _Fetcher:
         def __init__(self, categories=None):
@@ -53,13 +52,14 @@ def _add(eng, pid, status, reason=None, title=None, score=90):
         s.commit()
 
 
-class _Notifier:
-    def __init__(self, fail_if=None):
-        self.sent, self.fail_if = [], fail_if
+@pytest.fixture
+def logs(monkeypatch):
+    out = []
 
-    async def send_message(self, msg, title=None):
-        self.sent.append((title, msg))
-        return not (self.fail_if and self.fail_if in msg)
+    async def _log(msg):
+        out.append(msg)
+    monkeypatch.setattr(worker.logger, "log", _log)
+    return out
 
 
 def _statuses(eng):
@@ -71,44 +71,38 @@ async def _no_score(papers, log=None):
     return {"reviewed": 0, "deep_read": 0}
 
 
-async def test_digest_is_chunked_and_marked_per_message(engine, monkeypatch):
-    for i in range(23):
-        _add(engine, f"2611.{i:05d}", "SUMMARIZED", score=99 - i)
-    n = _Notifier(fail_if="part 2/3")
-    monkeypatch.setattr(worker, "get_notifier", lambda: n)
+async def test_summarized_papers_stay_summarized(engine, monkeypatch, logs):
+    for i in range(3):
+        _add(engine, f"2611.{i:05d}", "SUMMARIZED")
+    _add(engine, "2611.00009", "NEW")
     monkeypatch.setattr(worker, "score_papers", _no_score)
     await worker.run_worker()
     st = _statuses(engine)
-    assert sum(v == "PUSHED" for v in st.values()) == 13    # parts 1 and 3
-    assert [k for k, v in st.items() if v == "SUMMARIZED"] == [f"2611.{i:05d}" for i in range(10, 20)]
-    assert all(msg.count("🔗") <= 10 for _, msg in n.sent)
+    assert [st[f"2611.{i:05d}"] for i in range(3)] == ["SUMMARIZED"] * 3   # no PUSHED step any more
+    assert any(m.startswith("Run finished") for m in logs)
 
 
-async def test_crash_is_reported(engine, monkeypatch):
+async def test_crash_is_logged(engine, monkeypatch, logs):
     _add(engine, "2611.00001", "NEW")
 
     async def boom(papers, log=None):
         raise RuntimeError("database is locked")
-    n = _Notifier()
-    monkeypatch.setattr(worker, "get_notifier", lambda: n)
     monkeypatch.setattr(worker, "score_papers", boom)
     await worker.run_worker()
-    assert any(t and "run failed" in t and "database is locked" in m for t, m in n.sent)
+    assert any("Worker cycle failed" in m and "database is locked" in m for m in logs)
     assert not verdict_pipeline.RUN_LOCK.locked()
 
 
-async def test_leftover_deep_reads_run_on_a_quiet_day(engine, monkeypatch):
+async def test_leftover_deep_reads_run_on_a_quiet_day(engine, monkeypatch, logs):
     _add(engine, "2611.00001", "SCORED", reason={"pipeline": "verdict"})
     called = []
 
     async def score(papers, log=None):
         called.append(len(papers))
         return {"reviewed": 0, "deep_read": 0}
-    n = _Notifier()
-    monkeypatch.setattr(worker, "get_notifier", lambda: n)
     monkeypatch.setattr(worker, "score_papers", score)
     await worker.run_worker()
-    assert called == [0] and not any("Taking a break" in m for _, m in n.sent)
+    assert called == [0] and not any("No new papers" in m for m in logs)
 
 
 async def test_backlog_is_reported(engine, monkeypatch):
@@ -127,13 +121,6 @@ async def test_backlog_is_reported(engine, monkeypatch):
     assert [x["id"] for x in bl["deep_gave_up"]] == ["2611.00002"]
     assert [x["id"] for x in bl["deep_waiting"]] == ["2611.00003"]
     assert [x["id"] for x in bl["review_pending"]] == ["2611.00004"] and bl["screen_pending"] == 1
-    msg = worker.backlog_section(bl, since=datetime(2029, 1, 1))
-    assert "Flaky paper" in msg and "ReadTimeout" in msg and "http://agent.local/paper/2611.00001" in msg
-    assert "Broken paper" in msg and "1 waiting for a deep-read slot" in msg
-    assert "1 waiting for a review" in msg and "1 not screened yet" in msg
-    # a paper given up on an earlier night is only counted
-    later = worker.backlog_section(bl, since=datetime(2031, 1, 1))
-    assert "Broken paper" not in later and "1 given up earlier" in later
 
 
 def test_restart_marks_running_readings_failed(engine):
@@ -203,24 +190,6 @@ def test_lines_skips_embedded_images():
     assert len(lines) == 1
     assert seen_flags[0][0] == "dict"
     assert (seen_flags[0][1] & pymupdf.TEXT_PRESERVE_IMAGES) == 0
-
-
-async def test_lark_error_code_is_a_failure(monkeypatch):
-    calls = []
-
-    async def post(self, url, json=None, **kw):
-        calls.append(json)
-        return httpx.Response(200, json={"code": 9499, "msg": "Bad Request"}, request=httpx.Request("POST", url))
-    monkeypatch.setattr(httpx.AsyncClient, "post", post)
-    lark = notifier_mod.LarkNotifier("http://lark.local/hook")
-    lark.RETRY_DELAYS = (0, 0)
-    assert await lark.send_message("hello") is False
-    assert len(calls) == 3
-
-    async def ok(self, url, json=None, **kw):
-        return httpx.Response(200, json={"code": 0, "msg": "success"}, request=httpx.Request("POST", url))
-    monkeypatch.setattr(httpx.AsyncClient, "post", ok)
-    assert await lark.send_message("hello") is True
 
 
 async def test_batch_polling_survives_a_network_blip(engine):

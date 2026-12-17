@@ -366,13 +366,12 @@ async def test_project_match_collects_without_push(db, monkeypatch):
         project_service.create("masktok ")  # duplicate name (case-insensitive)
 
 
-async def test_hot_lane_refresh_pending_section(db, monkeypatch):
+async def test_hot_lane_refresh_and_pending(db, monkeypatch):
     from src.services import hot_service
     monkeypatch.setattr(hot_service, "engine", db)
     monkeypatch.setattr(hot_service.settings, "HOT_MIN_UPVOTES", 50)
     monkeypatch.setattr(hot_service.settings, "HOT_MIN_STARS", 500)
     monkeypatch.setattr(hot_service.settings, "HOT_MAX_PER_RUN", 5)
-    monkeypatch.setattr(hot_service.settings, "PUBLIC_BASE_URL", "http://nas:8000")
     with Session(db) as s:
         for pid in ("2611.00021", "2611.00022", "2611.00023"):
             s.add(_paper(pid, title=f"Paper {pid}"))
@@ -389,11 +388,6 @@ async def test_hot_lane_refresh_pending_section(db, monkeypatch):
     assert r == {"seen": 3, "added": 0}
     pend = hot_service.pending()
     assert [x.paper_id for x in pend] == ["2611.00021", "2611.00022"]   # upvotes or stars; 00023 is not hot
-    with Session(db) as s:
-        papers = {p.id: p for p in s.exec(select(Paper)).all()}
-    msg = hot_service.section(pend, papers, {"2611.00021": "大家在讨论。"})
-    assert "🔥 Hot this week (2)" in msg and "👍 120" in msg and "⭐ 900 stars" in msg
-    assert "💬 大家在讨论。" in msg and "http://nas:8000/read/2611.00021" in msg and "💡 Big model." in msg
     hot_service.mark_pushed(["2611.00021", "2611.00022"])
     assert hot_service.pending() == []
     await hot_service.refresh()            # upvotes only go up; pushed papers stay pushed

@@ -28,7 +28,9 @@ def test_author_parsing_cleaning():
     mock_feed = MagicMock()
     mock_feed.entries = [mock_entry]
 
-    with patch('feedparser.parse', return_value=mock_feed):
+    # no library lookup: the test must not depend on a local database
+    with patch('feedparser.parse', return_value=mock_feed), \
+            patch.object(ArxivFetcher, '_known_ids', staticmethod(lambda ids: set())):
         fetcher = ArxivFetcher()
         papers = fetcher.fetch_papers(max_results=1)
 

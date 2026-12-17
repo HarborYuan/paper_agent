@@ -78,7 +78,7 @@ class HotSignal(SQLModel, table=True):
     github_repo: Optional[str] = None
     first_seen: datetime = Field(default_factory=datetime.now)
     updated_at: datetime = Field(default_factory=datetime.now)
-    pushed_at: Optional[datetime] = None    # sent in the Hot section (each paper once)
+    pushed_at: Optional[datetime] = None    # legacy: sent in the retired Lark Hot section
 
 
 class PaperReading(SQLModel, table=True):

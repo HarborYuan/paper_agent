@@ -116,7 +116,7 @@ def search_papers(
     """
     Semantic search over all papers (title+abstract embeddings). Give a natural-language `query` (any language)
     and/or `seed_ids` (arXiv ids — searches near their mean vector, seeds excluded). Filters: `days` (published
-    within the last N days), `min_score` (e.g. 85 = the digest threshold), `status` (e.g. ["PUSHED"]),
+    within the last N days), `min_score` (e.g. 85 = the digest threshold), `status` (e.g. ["SUMMARIZED", "PUSHED"]; PUSHED is a legacy status),
     `category` (e.g. "cs.CV"), `exclude_ids`. Returns compact records with a cosine `similarity` (0–1).
     """
     body = {"query": query, "paper_ids": seed_ids, "days": days, "min_score": min_score, "status": status,
@@ -140,8 +140,8 @@ def recent_papers(
 ) -> List[Dict[str, Any]]:
     """
     Papers published within the last `days`, newest first, compact records. Default `min_score=85` gives the
-    papers that made the user's digest; pass `min_score=None` (null) for everything fetched. `status` is a
-    comma-separated list (NEW, SCORED, FILTERED, SUMMARIZED, PUSHED).
+    papers that made the user's picks; pass `min_score=None` (null) for everything fetched. `status` is a
+    comma-separated list (NEW, SCORED, FILTERED, SUMMARIZED, PUSHED; PUSHED is legacy, same as SUMMARIZED).
     """
     return _get("/api/papers/recent", days=days, min_score=min_score, status=status, category=category, limit=limit, compact=True)
 

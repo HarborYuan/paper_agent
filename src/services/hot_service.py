@@ -1,14 +1,14 @@
 """
-Hot lane: papers that are popular right now, pushed in their own digest section whether or not they
-match the profile.
+Hot lane: papers that are popular right now (Hugging Face Daily Papers).
 
-- refresh(): pull Hugging Face Daily Papers for the last HOT_LOOKBACK_DAYS days and upsert upvotes /
-  GitHub stars into hotsignal. Hot papers missing from the library are added (status NEW) so the normal
-  pipeline scores them in the same run.
-- pending(): hot (upvotes >= HOT_MIN_UPVOTES or stars >= HOT_MIN_STARS) and not pushed yet, most
-  upvoted first, at most HOT_MAX_PER_RUN.
-- chatter(): one Claude call with the web_search tool on the pending list — what people say about them.
-- section(): the Lark message; mark_pushed() records them so each paper is pushed once.
+- refresh(): the only part the nightly run calls. Pulls Hugging Face Daily Papers for the last
+  HOT_LOOKBACK_DAYS days and upserts upvotes / GitHub stars into hotsignal. Hot papers missing from the
+  library are added (status NEW) so the normal pipeline scores them in the same run; from there they show
+  up like any other paper (homepage, picks, search) only if they clear the score threshold.
+- pending() / chatter() / mark_pushed(): left from the retired Lark "Hot this week" section and not called
+  by the run any more (no message is sent, no web search is spent). pending(): hot (upvotes >=
+  HOT_MIN_UPVOTES or stars >= HOT_MIN_STARS) and not marked yet, most upvoted first, at most
+  HOT_MAX_PER_RUN. chatter(): one Claude web_search call on such a list. mark_pushed(): sets pushed_at.
 """
 import asyncio
 import json
@@ -165,32 +165,4 @@ async def chatter(papers: List[Paper], log=None) -> Dict[str, str]:
     out = {re.sub(r"v\d+$", "", k.strip("[] ")): v.strip() for k, v in data.items() if isinstance(v, str) and v.strip()}
     if log:
         await log(f"Hot lane: web search ({searches} searches) found discussion for {len(out)} of {len(papers)} papers")
-    return out
-
-
-def section(sigs: List[HotSignal], papers: Dict[str, Paper], talk: Dict[str, str]) -> Optional[str]:
-    """The Lark message for the Hot section (None if nothing to send)."""
-    from src.services.paper_views import summary_tldr
-    rows = [s for s in sigs if s.paper_id in papers]
-    if not rows:
-        return None
-    labels = {"must_read": "Must Read", "worth_reading": "Worth Reading", "skim": "Skim", "skip": "Skip"}
-    out = f"🔥 Hot this week ({len(rows)})\n" + "─" * 30 + "\n\n"
-    for i, sig in enumerate(rows, 1):
-        p = papers[sig.paper_id]
-        try:
-            r = json.loads(p.score_reason or "{}")
-            v = (r.get("deep") or r.get("stage2") or {}).get("verdict")
-        except (json.JSONDecodeError, AttributeError):
-            v = None
-        pop = f"👍 {sig.upvotes}" + (f" · ⭐ {sig.github_stars} stars" if sig.github_stars else "")
-        out += f"{i}. {p.title}\n   {pop}" + (f" · {labels[v]}" if v in labels else "") + "\n"
-        tl = summary_tldr(p.summary_personalized, 150) if p.summary_personalized else (sig.ai_summary or "")[:200]
-        if tl:
-            out += f"   💡 {tl}\n"
-        if talk.get(p.id):
-            out += f"   💬 {talk[p.id]}\n"
-        if settings.PUBLIC_BASE_URL:
-            out += f"   📖 {settings.PUBLIC_BASE_URL.rstrip('/')}/read/{p.id}\n"
-        out += f"   🔗 https://arxiv.org/abs/{p.id}\n\n"
     return out

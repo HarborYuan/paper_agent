@@ -27,7 +27,6 @@ from src.services.settings_service import (
 )
 from src.services.model_catalog import model_catalog
 from src.services.usage_service import usage_summary
-from src.services.notifier import get_notifier
 from src.services import embedding_service
 from src.services.paper_views import compact_paper, card_paper, reading_badges, paper_verdict
 from src.services import author_index as author_index_service
@@ -115,7 +114,7 @@ async def trigger_run(background_tasks: BackgroundTasks):
 
 class AddPaperRequest(SQLModel):
     input: str
-    push: bool = True  # False: skip the individual notification; the next scheduled digest picks the paper up
+    push: bool = True  # ignored; kept so older clients that still send it keep working
 
 @api.post("/papers/add")
 async def add_paper(request: AddPaperRequest, background_tasks: BackgroundTasks, session: Session = Depends(get_session)):
@@ -152,7 +151,7 @@ async def add_paper(request: AddPaperRequest, background_tasks: BackgroundTasks,
         # If it exists, we can still trigger a re-process if requested? 
         # For now, just say it exists, but maybe trigger processing if it's incomplete?
         if existing.status in ["NEW", "FILTERED", "ERROR"]:
-             background_tasks.add_task(process_single_paper, arxiv_id, False, request.push)
+             background_tasks.add_task(process_single_paper, arxiv_id, False)
              return {"message": f"Paper {arxiv_id} already exists, triggered re-processing.", "id": arxiv_id}
         return {"message": f"Paper {arxiv_id} already exists.", "id": arxiv_id}
 
@@ -174,7 +173,7 @@ async def add_paper(request: AddPaperRequest, background_tasks: BackgroundTasks,
         return {"message": "Error saving paper, might already exist."}
         
     # Trigger processing
-    background_tasks.add_task(process_single_paper, new_paper.id, False, request.push)
+    background_tasks.add_task(process_single_paper, new_paper.id, False)
 
     return {"message": f"Paper {new_paper.id} added and processing started.", "paper": new_paper}
 
@@ -294,7 +293,7 @@ def search_papers(
 def recent_papers(
     days: int = Query(7, description="Papers published within the last N days"),
     min_score: Optional[int] = Query(None, description="Minimum (final) score, e.g. 85 for the digest set"),
-    status: Optional[str] = Query(None, description="Comma-separated statuses, e.g. PUSHED,SUMMARIZED"),
+    status: Optional[str] = Query(None, description="Comma-separated statuses, e.g. SUMMARIZED,PUSHED (PUSHED is legacy)"),
     category: Optional[str] = None,
     limit: int = 100,
     compact: bool = True,
@@ -750,8 +749,8 @@ async def update_paper_score(paper_id: str, score: int, session: Session = Depen
 async def rescore_date(date: str, background_tasks: BackgroundTasks, push: bool = False, session: Session = Depends(get_session)):
     """
     Re-run the verdict pipeline (screen -> review -> deep read) on all papers of a date, as Batch API jobs.
-    Rate limited to once per 60 seconds per date. Newly qualifying papers stay SUMMARIZED and go out with
-    the next scheduled digest (`push` is kept for compatibility).
+    Rate limited to once per 60 seconds per date. Newly qualifying papers end in SUMMARIZED
+    (`push` is ignored, kept for compatibility).
     """
     try:
         # Rate Limiting
@@ -789,7 +788,7 @@ async def rescore_date(date: str, background_tasks: BackgroundTasks, push: bool 
             async with verdict_pipeline.RUN_LOCK:   # waits for a nightly run or backfill to finish
                 await verdict_pipeline.run_pipeline(papers, ClaudeRunner(), log=logger.log)
         background_tasks.add_task(job)
-        return {"message": f"Started re-scoring {len(papers)} papers on {date} (Batch API; newly qualifying papers go out with the next digest)"}
+        return {"message": f"Started re-scoring {len(papers)} papers on {date} (Batch API)"}
         
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
@@ -797,8 +796,8 @@ async def rescore_date(date: str, background_tasks: BackgroundTasks, push: bool 
 @api.post("/papers/mark-pushed")
 def mark_pushed(start: str, end: str, session: Session = Depends(get_session)):
     """
-    Mark SUMMARIZED papers published in [start, end] (YYYY-MM-DD, inclusive) as PUSHED without sending
-    them, e.g. after a backfill whose papers should stay on the homepage only.
+    Legacy: mark SUMMARIZED papers published in [start, end] (YYYY-MM-DD, inclusive) as PUSHED. Nothing
+    reads PUSHED differently from SUMMARIZED any more; kept so existing scripts keep working.
     """
     try:
         lo = datetime.strptime(start, "%Y-%m-%d")
