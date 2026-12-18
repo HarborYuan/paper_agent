@@ -31,7 +31,7 @@ from src.services import embedding_service
 from src.services.paper_views import compact_paper, card_paper, reading_badges, paper_verdict
 from src.services import author_index as author_index_service
 from src.services import bibtex_service
-from src.services import verdict_pipeline, reading_page, claude_budget, project_service
+from src.services import verdict_pipeline, reading_page, claude_budget, project_service, run_service
 from src.services.arxiv import ArxivAPIError
 
 
@@ -46,6 +46,9 @@ async def lifespan(app: FastAPI):
         n = verdict_pipeline.reset_interrupted()
         if n:
             await logger.log(f"Marked {n} deep read(s) interrupted by the restart as failed.")
+        n = run_service.mark_interrupted()
+        if n:
+            await logger.log(f"Marked {n} pipeline run(s) interrupted by the restart.")
         await scheduler_service.start()
     except Exception as e:
         await logger.log(f"DB/Scheduler Init Error: {e}")
@@ -109,7 +112,7 @@ async def trigger_run(background_tasks: BackgroundTasks):
     """
     if verdict_pipeline.RUN_LOCK.locked():
         raise HTTPException(status_code=409, detail="A run or a backfill is already in progress.")
-    background_tasks.add_task(run_worker)
+    background_tasks.add_task(run_worker, "manual")
     return {"message": "Paper processing cycle started in background."}
 
 class AddPaperRequest(SQLModel):
@@ -494,6 +497,17 @@ def papers_feed(
 def pipeline_backlog():
     """Papers the pipeline still owes work on: failed deep reads (retried next run / given up) and queues."""
     return verdict_pipeline.backlog()
+
+
+@api.get("/pipeline/last-run")
+def pipeline_last_run(trigger: Optional[str] = Query(None, pattern="^(scheduled|manual)$"),
+                      session: Session = Depends(get_session)):
+    """
+    The latest nightly run (scheduled or manual "Fetch New"; `trigger=scheduled` for the scheduled one only):
+    status, counts, fetch / crash errors, LLM cost, and its key papers (deep-read in that run, Must Read /
+    Worth Reading). {"run": null, "key_papers": []} before the first recorded run.
+    """
+    return run_service.last_run(session, trigger)
 
 
 @api.get("/papers/backfill-verdicts")

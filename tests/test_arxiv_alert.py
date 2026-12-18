@@ -144,7 +144,7 @@ def test_outage_still_processes_pending_papers(monkeypatch):
     logs = _patch(monkeypatch, _engine_with("NEW"))
     scored = []
 
-    async def _score(papers, log=None):
+    async def _score(papers, log=None, **kw):
         scored.extend(p.id for p in papers)
         return {"reviewed": 0, "deep_read": 0}
 

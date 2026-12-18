@@ -31,7 +31,8 @@ class SchedulerService:
             trigger = CronTrigger(hour=hour, minute=minute, timezone="UTC")
             # A busy event loop at the trigger time must delay the run, not skip it (APScheduler's
             # default grace period is one second).
-            self.scheduler.add_job(run_worker, trigger=trigger, id=JOB_ID, replace_existing=True,
+            self.scheduler.add_job(run_worker, trigger=trigger, kwargs={"trigger": "scheduled"}, id=JOB_ID,
+                                   replace_existing=True,
                                    misfire_grace_time=6 * 3600, coalesce=True, max_instances=1)
             if not self.scheduler.running:
                 self.scheduler.start()

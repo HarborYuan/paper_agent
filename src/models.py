@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, List
 from sqlmodel import SQLModel, Field, Column, LargeBinary
 import json
@@ -167,3 +167,29 @@ class BibEntry(SQLModel, table=True):
     checked_at: Optional[datetime] = None           # when the agent last checked
     created_at: datetime = Field(default_factory=datetime.now)
     updated_at: datetime = Field(default_factory=datetime.now)
+
+
+def utcnow() -> datetime:
+    """Naive UTC now (SQLite keeps no offset); serialise with +00:00."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class PipelineRun(SQLModel, table=True):
+    """
+    One row per nightly cycle (run_worker: scheduled or the manual "Fetch New"); backfills and single-paper
+    processing are not runs. Times are naive UTC. Exposed at GET /api/pipeline/last-run.
+    """
+    id: Optional[int] = Field(default=None, primary_key=True)
+    trigger: str = Field(default="scheduled", index=True)   # scheduled | manual
+    status: str = "running"                 # running | ok | failed | interrupted (a restart killed it)
+    started_at: datetime = Field(default_factory=utcnow)
+    finished_at: Optional[datetime] = None
+    fetch_error: Optional[str] = None       # arXiv fetch failed; the run still processed pending papers
+    error: Optional[str] = None             # "<ExceptionType>: <message>" when the cycle raised
+    fetched: int = 0                        # new papers saved
+    scored: int = 0
+    reviewed: int = 0
+    deep_read: int = 0
+    key: int = 0                            # len(key_paper_ids)
+    key_paper_ids: Optional[str] = None     # JSON list: deep-read in this run, SUMMARIZED, Must Read / Worth Reading
+    cost_usd: Optional[float] = None

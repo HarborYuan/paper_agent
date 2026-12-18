@@ -23,6 +23,7 @@ MCP server (stdio) that exposes a running [Paper Agent](..) instance to Claude C
 | `set_user_score(paper_id, score)` | Write the user's judgement back (overrides AI score) |
 | `add_paper(arxiv_id_or_url)` | Add a paper: screen, review and (if worth reading) deep read |
 | `agent_status()` | Models, gates, Claude budget, embedding coverage |
+| `get_last_run(scheduled_only=false)` | Latest nightly run: status, fetch / crash errors, counts, LLM cost, and its key papers (Must Read / Worth Reading deep-read in that run) |
 | `get_bibtex(paper_ids?)` | BibTeX for any arXiv ids (`@inproceedings`/`booktitle` for conferences, `@article`/`journal` otherwise) + `needs_check`; no ids = whole library |
 | `bibtex_venue_hints(paper_ids)` | Read-only: current arXiv comment / journal_ref / DOI, raw |
 | `set_bibtex_status(paper_id, status, venue?, venue_type?, year?, evidence?)` | Write the agent's verdict back (venue stored as written) — `published` (final), `preprint` (re-flagged after 30 days), `unchecked` |

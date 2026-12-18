@@ -489,10 +489,12 @@ def select_for_deep(papers: List[Paper], limit: int) -> List[Paper]:
 
 
 async def run_pipeline(papers: List[Paper], runner: Optional[ClaudeRunner] = None, log=None,
-                       batch: Optional[bool] = None, deep_limit: Optional[int] = None) -> Dict[str, int]:
+                       batch: Optional[bool] = None, deep_limit: Optional[int] = None,
+                       done_ids: Optional[List[str]] = None) -> Dict[str, int]:
     """
     Screen -> review -> deep read for NEW papers (user-scored papers are skipped). Every stage is
     sized against the Claude budget first; whatever does not fit stays NEW / SCORED for the next run.
+    Ids whose deep read completed are appended to `done_ids` (the nightly run record's key papers).
     """
     runner = runner or ClaudeRunner()
     papers = [p for p in papers if p.user_score is None]
@@ -540,6 +542,8 @@ async def run_pipeline(papers: List[Paper], runner: Optional[ClaudeRunner] = Non
     await _say(log, f"Review: {len(rv)} reviewed, {len(chosen)} go to deep read")
     dr = await deep_read(chosen, runner, log, batch, final=True)
     stats["deep_read"] = len(dr)
+    if done_ids is not None:
+        done_ids.extend(dr)
     return stats
 
 

@@ -227,7 +227,7 @@ All endpoints are served under the **`/api`** prefix (e.g. `GET /api/papers`) so
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `POST` | `/api/run` | Trigger fetch + score + summarize cycle |
+| `POST` | `/api/run` | Trigger fetch + score + summarize cycle (recorded as a `manual` run) |
 | `GET` | `/api/papers` | List papers (`?date=YYYY-MM-DD`, `?status=`, `?ids=a,b,c`, `?compact=true`) |
 | `GET` | `/api/papers/search` | Search papers by title (`?q=query`, `?compact=true`, `?view=card` for the home-page card records) |
 | `GET` | `/api/papers/{id}` | Get single paper details |
@@ -238,6 +238,7 @@ All endpoints are served under the **`/api`** prefix (e.g. `GET /api/papers`) so
 | `POST` / `GET` | `/api/papers/backfill-verdicts?start=&end=&deep_limit=` | Re-run the pipeline over a publication-date range in the background (Batch API, newest day first) / its progress |
 | `POST` | `/api/papers/mark-pushed?start=&end=` | Legacy: set `SUMMARIZED` papers of a date range to `PUSHED` (no effect on any view); returns `{"marked": n}` |
 | `GET` | `/api/pipeline/backlog` | What the pipeline still owes: deep reads to retry, given up, and queue sizes |
+| `GET` | `/api/pipeline/last-run?trigger=` | Latest nightly run (`trigger=scheduled` for the scheduled one only): `{"run": {id, trigger, status (ok / failed / running / interrupted), started_at, finished_at (UTC), fetch_error, error, counts {fetched, scored, reviewed, deep_read, key}, cost_usd}, "key_papers": [{id, title, verdict, score, tldr, published_at}]}` — key papers = deep-read in that run and Must Read / Worth Reading; `{"run": null, "key_papers": []}` before the first run |
 | `PATCH` | `/api/papers/{id}/score?score=N` | Set a manual score (overrides AI, disables re-scoring) |
 | `POST` | `/api/papers/re-score-date?date=YYYY-MM-DD` | Re-run the pipeline on all papers of a date (Batch API) |
 | `GET` / `POST` / `PATCH` / `DELETE` | `/api/projects` · `/api/projects/{id or name}` | List / create (`name`, `description`, `keywords`, `seed_paper_ids`) / edit / delete projects |

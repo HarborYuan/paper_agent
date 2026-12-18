@@ -35,7 +35,8 @@ mcp = FastMCP(
         "recent_papers for 'what came out lately', papers_by_people for people of interest, get_paper to read "
         "one paper in depth (verdict, TL;DR, optional full text), related_papers for neighbours, "
         "deep_read_paper / get_deep_read for the paragraph-by-paragraph reading with flagged claims, "
-        "list_projects / get_project / create_project / add_papers_to_project for projects. set_user_score and mark_people_important write the user's "
+        "list_projects / get_project / create_project / add_papers_to_project for projects, get_last_run for how the "
+        "latest nightly run went (errors, counts, its key papers). set_user_score and mark_people_important write the user's "
         "feedback back so future scoring improves. BibTeX: get_bibtex returns citation entries for any arXiv id; "
         "the server never looks up venues itself — for entries in `needs_check` YOU verify whether the paper was "
         "accepted (bibtex_venue_hints, then web sources if needed) and write the verdict back with set_bibtex_status, "
@@ -340,6 +341,19 @@ def agent_status() -> Dict[str, Any]:
         "warnings": llm.get("warnings"), "claude_budget": _get("/api/claude/budget"),
         "embeddings": {k: emb.get(k) for k in ("model", "dim", "total_papers", "embedded", "missing", "index_size")},
     }
+
+
+@mcp.tool()
+def get_last_run(scheduled_only: bool = False) -> Dict[str, Any]:
+    """
+    Outcome of the latest nightly run (scheduled, or a manual "Fetch New"; scheduled_only=True for the
+    scheduled one): `run` = {id, trigger, status (ok | failed | running | interrupted), started_at, finished_at
+    (UTC), fetch_error (arXiv fetch failed; pending papers were still processed), error (the cycle crashed),
+    counts {fetched, scored, reviewed, deep_read, key}, cost_usd}, and `key_papers` = the papers deep-read in
+    that run that came out Must Read / Worth Reading ({id, title, verdict, score, tldr, published_at}),
+    Must Read first. {"run": null, "key_papers": []} before the first recorded run.
+    """
+    return _get("/api/pipeline/last-run", trigger="scheduled" if scheduled_only else None)
 
 
 # ---------------------------------------------------------------------------

@@ -58,7 +58,7 @@ def _insert(engine, pid, status):
 
 
 def _base_patches(monkeypatch, engine, scored):
-    async def _score(papers, log=None):
+    async def _score(papers, log=None, **kw):
         scored.extend(p.id for p in papers)
         return {"reviewed": 0, "deep_read": 0}
 

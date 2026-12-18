@@ -67,7 +67,7 @@ def _statuses(eng):
         return {p.id: p.status for p in s.exec(select(Paper)).all()}
 
 
-async def _no_score(papers, log=None):
+async def _no_score(papers, log=None, **kw):
     return {"reviewed": 0, "deep_read": 0}
 
 
@@ -85,7 +85,7 @@ async def test_summarized_papers_stay_summarized(engine, monkeypatch, logs):
 async def test_crash_is_logged(engine, monkeypatch, logs):
     _add(engine, "2611.00001", "NEW")
 
-    async def boom(papers, log=None):
+    async def boom(papers, log=None, **kw):
         raise RuntimeError("database is locked")
     monkeypatch.setattr(worker, "score_papers", boom)
     await worker.run_worker()
@@ -97,7 +97,7 @@ async def test_leftover_deep_reads_run_on_a_quiet_day(engine, monkeypatch, logs)
     _add(engine, "2611.00001", "SCORED", reason={"pipeline": "verdict"})
     called = []
 
-    async def score(papers, log=None):
+    async def score(papers, log=None, **kw):
         called.append(len(papers))
         return {"reviewed": 0, "deep_read": 0}
     monkeypatch.setattr(worker, "score_papers", score)

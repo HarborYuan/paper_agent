@@ -194,6 +194,20 @@ def migration_005_bib_published_authors(session: Session):
         logger.error(f"Migration 005 Failed: {e}")
         raise e
 
+def migration_007_pipeline_run(session: Session):
+    """
+    Table of nightly runs (one row per run_worker cycle) behind GET /api/pipeline/last-run.
+    (init_db's SQLModel.metadata.create_all normally creates it already; this keeps the step explicit.)
+    """
+    from src.models import PipelineRun
+    logger.info("Migration 007: Creating pipelinerun table...")
+    try:
+        PipelineRun.__table__.create(bind=session.get_bind(), checkfirst=True)
+        session.commit()
+    except Exception as e:
+        logger.error(f"Migration 007 Failed: {e}")
+        raise e
+
 MIGRATIONS = [
     migration_001_add_user_score,
     migration_002_clean_authors,
@@ -201,6 +215,7 @@ MIGRATIONS = [
     migration_004_two_stage_scoring,
     migration_005_bib_published_authors,
     migration_006_index_published_at,
+    migration_007_pipeline_run,
 ]
 
 def check_and_migrate(dev_commit: bool = False):
