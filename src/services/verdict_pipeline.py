@@ -167,10 +167,26 @@ def _save(paper: Paper, **fields) -> None:
 
 def _verify_flags(notes: List[dict], units: List[dict]) -> None:
     text = {u["id"]: (u.get("text") or u.get("caption") or "") for u in units}
-    norm = lambda t: re.sub(r"\s+", " ", t or "").strip()
+    norm = lambda t: re.sub(r"\s+", " ", t if isinstance(t, str) else "").strip()
     for n in notes:
         for f in n.get("flags", []):
             f["verified"] = bool(f.get("span")) and norm(f["span"]) in norm(text.get(f.get("id"), ""))
+
+
+def _dicts(items: Any) -> List[dict]:
+    """The dict elements of a list from a model answer (anything else in it is dropped)."""
+    return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+
+
+def _strs(items: Any) -> List[str]:
+    return [x for x in items if isinstance(x, str)] if isinstance(items, list) else []
+
+
+def _need_object(d: Any) -> dict:
+    """A structured answer must be a JSON object; anything else is a malformed result (see _guarded)."""
+    if not isinstance(d, dict):
+        raise ValueError(f"expected JSON object, got {type(d).__name__}")
+    return d
 
 
 # ---------------------------------------------------------------------------- request builders
@@ -256,7 +272,11 @@ async def screen(papers: List[Paper], runner: ClaudeRunner, log=None, batch=None
 
 
 def _apply_screen(p: Paper, d: dict, model: str, keep) -> None:
-    s1 = 20 * int(d["relevance"])
+    _need_object(d)
+    d["relevance"] = int(d["relevance"])
+    if "matched_projects" in d:
+        d["matched_projects"] = _strs(d["matched_projects"])
+    s1 = 20 * d["relevance"]
     reason = {"pipeline": "verdict", "stage1": {"model": model, "score": s1, **d}}
     passed = d["relevance"] >= settings.SCREEN_MIN_RELEVANCE or p.id in keep or bool(d.get("matched_projects"))
     _save(p, score_stage1=s1, score=s1, score_model=model, score_reason=json.dumps(reason, ensure_ascii=False),
@@ -298,6 +318,9 @@ async def review(papers: List[Paper], runner: ClaudeRunner, log=None, batch=None
 
 
 def _apply_review(p: Paper, d: dict, text: Optional[str], model: str, cand: dict) -> None:
+    _need_object(d)
+    if "project_matches" in d:
+        d["project_matches"] = _dicts(d["project_matches"])
     score = verdict_score(d["verdict"], d)
     reason = _reason(p)
     reason["stage2"] = {"model": model, "had_full_text": bool(text), "score": score, **d}
@@ -309,8 +332,8 @@ def _apply_review(p: Paper, d: dict, text: Optional[str], model: str, cand: dict
                       main_university=sanitize_text(d.get("main_university")),
                       main_affiliation=sanitize_text(d.get("main_affiliation")))
     _save(p, **fields)
-    for m in d.get("project_matches", []) or []:
-        if m.get("relevant") and m.get("project") in cand:
+    for m in _dicts(d.get("project_matches")):
+        if m.get("relevant") and isinstance(m.get("project"), str) and m["project"] in cand:
             try:
                 project_service.add_papers(m["project"], [p.id], source="auto", reason=m.get("reason"),
                                            similarity=cand[m["project"]])
@@ -380,7 +403,7 @@ async def _deep_read_chunk(papers: List[Paper], runner: ClaudeRunner, log=None, 
             _deep_failed(p, r.error if r else "no result")
             continue
         try:
-            out[p.id] = _apply_deep(p, dict(r.data), units, translated.get(p.id, {}), model, final,
+            out[p.id] = _apply_deep(p, dict(_need_object(r.data)), units, translated.get(p.id, {}), model, final,
                                     p.id in important, cfg.score_threshold)
         except Exception as e:
             await _say(log, f"  - deep result for {p.id} not applied: {type(e).__name__}: {e}")
@@ -390,8 +413,11 @@ async def _deep_read_chunk(papers: List[Paper], runner: ClaudeRunner, log=None, 
 
 def _apply_deep(p: Paper, d: dict, units, translations: Dict[str, str], model: str, final: bool,
                 important: bool, threshold: int) -> dict:
-    notes = d.pop("notes", [])
-    tl = (d.pop("tldr", "") or "").strip()
+    notes = _dicts(d.pop("notes", []))
+    for n in notes:
+        n["flags"] = _dicts(n.get("flags"))
+    tl = d.pop("tldr", "")
+    tl = tl.strip() if isinstance(tl, str) else ""
     summary = f"## TL;DR\n{tl}" if tl else ""
     if units:
         _verify_flags(notes, units)
@@ -415,9 +441,14 @@ def _apply_deep(p: Paper, d: dict, units, translations: Dict[str, str], model: s
 
 
 def _translations(r) -> Dict[str, str]:
+    """{unit id: translation} from a translate result: {"translations": [...]} or, defensively, a bare
+    list of {"id", "zh"} items; malformed items are skipped."""
     if r is None or not r.ok:
         return {}
-    return {t["id"]: t["zh"] for t in (r.data or {}).get("translations", []) if t.get("id") and t.get("zh")}
+    data = r.data
+    items = data.get("translations") if isinstance(data, dict) else data
+    return {t["id"]: t["zh"] for t in _dicts(items)
+            if isinstance(t.get("id"), str) and t["id"] and isinstance(t.get("zh"), str) and t["zh"]}
 
 
 async def _translate_gaps(papers, ctx, res, runner: ClaudeRunner, log=None) -> Dict[str, Dict[str, str]]:
@@ -518,7 +549,7 @@ async def run_pipeline(papers: List[Paper], runner: Optional[ClaudeRunner] = Non
     for pid, hits in emb.items():
         cand.setdefault(pid, {}).update({name: sim for name, sim in hits})
     for pid, d in s.items():
-        for name in d.get("matched_projects", []) or []:
+        for name in _strs(d.get("matched_projects")):
             cand.setdefault(pid, {}).setdefault(name, None)
     stats["project_candidates"] = len(cand)
     to_review = [p for p in papers if p.id in s and (s[p.id]["relevance"] >= settings.SCREEN_MIN_RELEVANCE

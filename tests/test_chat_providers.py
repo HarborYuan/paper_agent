@@ -523,6 +523,108 @@ def test_gemini_client_and_runner_config(monkeypatch):
     assert not cr.settings.chat_supports_batch
 
 
+# ============================================================================ malformed answers, per-model batch
+def test_finish_text_rejects_non_object_json_for_object_schema():
+    from src.services.claude_runner import ClaudeResult, finish_text
+    req = _req(schema=vp.TRANSLATE_SCHEMA)
+    r = finish_text(req, ClaudeResult(key="a"), '[{"id": "u1", "zh": "x"}]')
+    assert r.data is None and r.error == "expected JSON object, got list" and not r.ok
+    r = finish_text(req, ClaudeResult(key="a"), '"just a string"')
+    assert r.data is None and r.error == "expected JSON object, got str"
+    r = finish_text(req, ClaudeResult(key="a"), '{"translations": []}')
+    assert r.ok and r.data == {"translations": []}
+    # a non-object schema accepts whatever parses
+    r = finish_text(_req(schema={"type": "array"}), ClaudeResult(key="a"), "[1, 2]")
+    assert r.ok and r.data == [1, 2]
+
+
+async def test_gemini_top_level_array_is_an_error_not_data(db):
+    srv = GeminiServer(answer=lambda body: _gresp('[{"id": "u1", "zh": "x"}]'))
+    res = await ClaudeRunner(provider="gemini", client=srv.client(), use_batch=False).run(
+        [_req(model="gemini-3.1-flash-lite", schema=vp.TRANSLATE_SCHEMA)])
+    assert res["a"].data is None and res["a"].error == "expected JSON object, got list"
+
+
+def test_translations_tolerates_dict_list_and_malformed_items():
+    from src.services.claude_runner import ClaudeResult
+    ok = lambda data: ClaudeResult(key="t", data=data, text="")
+    good = [{"id": "u1", "zh": "一"}, {"id": "u2", "zh": "二"}]
+    assert vp._translations(ok({"translations": good})) == {"u1": "一", "u2": "二"}
+    assert vp._translations(ok(good)) == {"u1": "一", "u2": "二"}            # bare list
+    messy = [{"id": "u1", "zh": "一"}, "junk", None, 3, ["u2", "二"], {"id": "u3"}, {"zh": "四"},
+             {"id": "", "zh": "空"}, {"id": "u5", "zh": None}, {"id": 6, "zh": "六"}]
+    assert vp._translations(ok({"translations": messy})) == {"u1": "一"}
+    assert vp._translations(ok(messy)) == {"u1": "一"}
+    for bad in ({"translations": None}, {"translations": "x"}, {"translations": {"id": "u1"}}, {}, "text", 7, []):
+        assert vp._translations(ok(bad)) == {}
+    assert vp._translations(None) == {}
+    assert vp._translations(ClaudeResult(key="t", error="boom")) == {}
+
+
+def test_apply_stages_reject_non_dict_and_skip_malformed_items(monkeypatch):
+    saved, added = [], []
+    monkeypatch.setattr(vp, "_save", lambda p, **f: saved.append(f))
+    monkeypatch.setattr(vp, "_upsert_reading", lambda pid, **f: saved.append(f))
+    monkeypatch.setattr(vp.project_service, "add_papers", lambda name, ids, **kw: added.append(name))
+    p = SimpleNamespace(id="2612.00001", score_reason=None, summary_personalized=None)
+    for fn, args in ((vp._apply_screen, ("m", set())), (vp._apply_review, (None, "m", {}))):
+        for bad in ([{"relevance": 5}], "x", None):
+            with pytest.raises(ValueError, match="expected JSON object"):
+                fn(p, bad, *args)
+    assert not saved
+    d = {"relevance": 4, "matched_projects": ["Alpha", 3, None], "one_line_reason": "r"}
+    vp._apply_screen(p, d, "m", set())
+    assert d["matched_projects"] == ["Alpha"]
+    d = {**REVIEW_JSON, "project_matches": ["Alpha", None, {"project": "Alpha", "relevant": True, "reason": "r"},
+                                            {"project": ["Alpha"], "relevant": True}]}
+    vp._apply_review(p, d, None, "m", {"Alpha": 0.9})
+    assert added == ["Alpha"]
+    deep = {"verdict": "worth_reading", "relevance": 5, "novelty": 4, "evidence": 4, "reusability": 4,
+            "one_line_reason": "r", "tldr": ["not", "text"],
+            "notes": ["junk", {"id": "u1", "flags": ["bad", {"id": "u1", "span": "hello"}]}, {"id": "u2", "flags": "x"}]}
+    out = vp._apply_deep(p, deep, [{"id": "u1", "text": "hello world"}], {}, "m", True, False, 85)
+    assert out["verdict"] == "worth_reading"
+    notes = json.loads(saved[-1]["notes"])
+    assert notes == [{"id": "u1", "flags": [{"id": "u1", "span": "hello", "verified": True}]}, {"id": "u2", "flags": []}]
+
+
+def test_gemini_batch_capability_per_model():
+    b = gb.GeminiBackend(client=None)
+    assert not b.supports_batch_for("gemini-4-neon") and not b.supports_batch_for("models/gemini-4-neon")
+    assert b.supports_batch_for("gemini-3.1-flash-lite") and b.supports_batch_for("gemini-4-hydrogen")
+    assert ob.OpenAIBackend(client=None).supports_batch_for("gpt-5.4-mini")
+
+
+async def test_mixed_models_batch_and_realtime_side_by_side(db):
+    srv = GeminiServer()
+    logs = []
+
+    async def log(m):
+        logs.append(m)
+    reqs = [_req("deep0", model="gemini-4-neon", task="summary"), _req("deep1", model="gemini-4-neon", task="summary"),
+            _req("tr0", model="gemini-3.1-flash-lite", task="translate"),
+            _req("tr1", model="gemini-3.1-flash-lite", task="translate")]
+    res = await ClaudeRunner(provider="gemini", client=srv.client(), use_batch=True, poll_seconds=0).run(
+        reqs, log, batch=True)
+    assert set(res) == {"deep0", "deep1", "tr0", "tr1"} and all(r.ok for r in res.values())
+    assert not res["deep0"].batch and not res["deep1"].batch and res["tr0"].batch and res["tr1"].batch
+    # only flash-lite went to the Batch API; neon went straight to generateContent, never retried
+    assert [j["model"] for j in srv.jobs.values()] == ["gemini-3.1-flash-lite"]
+    realtime = [path for _, path, _ in srv.calls if path.endswith(":generateContent")]
+    assert len(realtime) == 2 and all(p.endswith("/models/gemini-4-neon:generateContent") for p in realtime)
+    assert not any("Retrying" in m for m in logs)
+    assert any("gemini-4-neon" in m and "real time" in m for m in logs)
+    rows = _rows(db)
+    assert sorted(r.model for r in rows) == ["gemini-3.1-flash-lite (batch)"] * 2 + ["gemini-4-neon"] * 2
+
+
+async def test_only_unbatchable_models_skip_the_batch_api(db):
+    srv = GeminiServer()
+    res = await ClaudeRunner(provider="gemini", client=srv.client(), use_batch=True, poll_seconds=0).run(
+        [_req("d", model="gemini-4-neon")])
+    assert res["d"].ok and not res["d"].batch and not srv.jobs
+
+
 # ============================================================================ settings
 def test_settings_schema_has_new_providers_and_keys():
     from src.services.settings_service import SCHEMA_BY_KEY, SECRET_KEYS

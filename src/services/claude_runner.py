@@ -5,7 +5,8 @@ Chat-model runner for the verdict pipeline (the name is historical: it drives ev
   per-paper user message; structured output via a JSON schema.
 - run() sends a list of requests either through the provider's Batch API (50% off, async, used by the
   nightly worker) or in real time (on-demand deep reads, single papers). Batch requests that error,
-  expire or are still pending after BATCH_MAX_WAIT_MINUTES are retried once in real time.
+  expire or are still pending after BATCH_MAX_WAIT_MINUTES are retried once in real time. Models a
+  backend marks as not batchable (supports_batch_for) run in real time next to the batch of the rest.
 - Providers (CHAT_PROVIDER):
     anthropic   Claude API, Message Batches API                       (this module)
     openrouter  Claude via OpenRouter's Anthropic-compatible endpoint, real time only (this module)
@@ -128,9 +129,15 @@ def finish_text(req: ClaudeRequest, res: ClaudeResult, text: Optional[str]) -> C
     res.text = text
     if req.schema is not None:
         try:
-            res.data = json.loads(text or "")
+            parsed = json.loads(text or "")
         except (json.JSONDecodeError, TypeError) as e:
             res.error = f"invalid JSON: {e}"
+            return res
+        if req.schema.get("type") == "object" and not isinstance(parsed, dict):
+            # e.g. a top-level array for an object schema: downstream code reads it with .get()
+            res.error = f"expected JSON object, got {type(parsed).__name__}"
+            return res
+        res.data = parsed
     return res
 
 
@@ -185,12 +192,16 @@ class ChatBackend:
       poll(job_id)              -> (terminal, job)
       cancel(job_id)
       results(job, by_cid)      async iterator of (custom_id, ClaudeResult) for a terminal job
+      supports_batch_for(model) whether requests for this model may go through the Batch API
     """
     provider = "anthropic"
     supports_batch = True
 
     def __init__(self, client: Any):
         self.client = client
+
+    def supports_batch_for(self, model: str) -> bool:
+        return self.supports_batch
 
     async def call(self, req: ClaudeRequest) -> ClaudeResult:
         raise NotImplementedError
@@ -405,9 +416,24 @@ class ClaudeRunner:
         use_batch = self.use_batch if batch is None else batch
         if use_batch and not self.backend.supports_batch:
             use_batch = False
-        if use_batch:
+        if not use_batch:
+            return await self.run_realtime(reqs)
+        # Models the provider's Batch API rejects run in real time, alongside the batch of the others.
+        batched = [r for r in reqs if self.backend.supports_batch_for(r.model)]
+        direct = [r for r in reqs if not self.backend.supports_batch_for(r.model)]
+        for model in dict.fromkeys(r.model for r in direct):
+            n = sum(r.model == model for r in direct)
+            await self._log(log, f"  - {model}: {n} request(s) run in real time ({self.provider} Batch API rejects this model)")
+        if not batched:
+            return await self.run_realtime(direct)
+
+        async def via_batch() -> Dict[str, ClaudeResult]:
             try:
-                return await self.run_batch(reqs, log)
+                return await self.run_batch(batched, log)
             except Exception as e:
                 await self._log(log, f"  - Batch submission failed ({e}); falling back to real time")
-        return await self.run_realtime(reqs)
+                return await self.run_realtime(batched)
+        if not direct:
+            return await via_batch()
+        batch_out, direct_out = await asyncio.gather(via_batch(), self.run_realtime(direct))
+        return {**batch_out, **direct_out}

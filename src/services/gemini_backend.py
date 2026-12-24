@@ -11,7 +11,8 @@ time, the Gemini Batch API (50% off) for nightly runs.
   thoughts_token_count is billed as output.
 - Batch: one job per model. Small groups go inline (metadata carries the custom id); groups whose
   requests exceed INLINE_MAX_BYTES (the API caps inline batches at 20 MB) are uploaded as a JSONL file
-  of {"key", "request"} lines and read back from the result file.
+  of {"key", "request"} lines and read back from the result file. Models in BATCH_UNSUPPORTED_MODELS
+  are never batched (the runner sends them in real time).
 """
 import io
 import json
@@ -25,6 +26,12 @@ INLINE_MAX_BYTES = 10 * 1024 * 1024
 MAX_OUTPUT_TOKENS = 65_536
 BATCH_TERMINAL = ("JOB_STATE_SUCCEEDED", "JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED",
                   "JOB_STATE_PARTIALLY_SUCCEEDED")
+# Models whose Batch API jobs fail: every item of a gemini-4-neon batchGenerateContent job, even a
+# minimal 128-token plain-text request, comes back {"error": {"code": 3, "message": "Request contains an
+# invalid argument."}} (live run, 2026-12), while the same requests succeed via generateContent and
+# gemini-3.1-flash-lite / gemini-4-hydrogen succeed in batch. Requests for these run in real time
+# instead of waiting out a doomed batch.
+BATCH_UNSUPPORTED_MODELS = {"gemini-4-neon"}
 REFUSAL_REASONS = ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY")
 
 # JSON Schema keywords Gemini's response_json_schema supports (others are dropped).
@@ -176,6 +183,9 @@ class GeminiBackend(ChatBackend):
     def __init__(self, client: Any):
         super().__init__(client)
         self._cids: Dict[str, List[str]] = {}   # job name -> custom ids in submission order
+
+    def supports_batch_for(self, model: str) -> bool:
+        return self.supports_batch and (model or "").split("/")[-1] not in BATCH_UNSUPPORTED_MODELS
 
     @property
     def aio(self):
