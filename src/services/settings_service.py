@@ -12,6 +12,7 @@ from dataclasses import dataclass, asdict, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.config import Settings, settings
+from src.services.llm_pricing import PROVIDER_DEFAULTS, PROVIDERS, model_family, provider_family
 from src.services import env_file as envf   # module-qualified so tests can redirect the target file
 
 # ---- LLM task names (shared with llm.py / usage_service.py)
@@ -51,17 +52,26 @@ SCHEMA: List[Field] = [
     Field("OPENROUTER_BASE_URL", "provider", "str", "OpenRouter base URL", "OpenAI-compatible endpoint.",
           pattern=r"^https?://.+"),
     Field("CHAT_PROVIDER", "provider", "enum", "Chat models via",
-          "anthropic: Claude API (Batch API, subscription credits). openrouter: OpenRouter key, real time only.",
-          options=["anthropic", "openrouter"]),
+          "anthropic: Claude API. openrouter: Claude through an OpenRouter key, real time only. "
+          "openai: OpenAI API (gpt-*). gemini: Gemini API (gemini-*). anthropic, openai and gemini support the 50%-off Batch API.",
+          options=list(PROVIDERS)),
     Field("ANTHROPIC_API_KEY", "provider", "secret", "Anthropic API key",
           "Claude API key from the Claude Console. Model ids starting with claude- (e.g. claude-haiku-5-5) go to the Anthropic API."),
+    Field("OPENAI_API_KEY", "provider", "secret", "OpenAI API key",
+          "Used when CHAT_PROVIDER is openai (model ids such as gpt-5.4-mini)."),
+    Field("OPENAI_BASE_URL", "provider", "str", "OpenAI base URL",
+          "Empty = https://api.openai.com/v1. Only change it for an OpenAI-compatible proxy that also serves the Files and Batch APIs.",
+          pattern=r"^(https?://.+)?$"),
+    Field("GEMINI_API_KEY", "provider", "secret", "Gemini API key",
+          "Google AI Studio key, used when CHAT_PROVIDER is gemini (model ids such as gemini-3.1-pro-preview)."),
     # Verdict pipeline
     Field("SCREEN_MIN_RELEVANCE", "pipeline", "int", "Screen: minimum relevance for review", "", min=0, max=5),
     Field("LLM_MODEL_TRANSLATE", "models", "str", "Translation model", "", owner="models"),
-    Field("LLM_USE_BATCH", "pipeline", "bool", "Use the Batch API for nightly runs", "50% cheaper; results usually within an hour."),
-    Field("CLAUDE_MONTHLY_BUDGET", "pipeline", "int", "Claude budget per billing cycle (USD)",
-          "Estimated spend cap; stages are skipped or trimmed once it is reached.", min=0, max=10000),
-    Field("CLAUDE_BUDGET_RESET_DAY", "pipeline", "int", "Claude billing cycle reset day", "Day of month the included API credits refresh.", min=1, max=28),
+    Field("LLM_USE_BATCH", "pipeline", "bool", "Use the Batch API for nightly runs",
+          "50% cheaper; results usually within an hour. Claude API, OpenAI and Gemini (not OpenRouter)."),
+    Field("CLAUDE_MONTHLY_BUDGET", "pipeline", "int", "Chat model budget per billing cycle (USD)",
+          "Estimated spend cap for the chat models of any provider; stages are skipped or trimmed once it is reached.", min=0, max=10000),
+    Field("CLAUDE_BUDGET_RESET_DAY", "pipeline", "int", "Billing cycle reset day", "Day of month the included API credits refresh.", min=1, max=28),
     Field("DEEP_READ_MAX_PER_RUN", "pipeline", "int", "Max deep reads per run", "must_read first, then by score; the rest wait for the next run.", min=0, max=200),
     Field("PROJECT_SIM_THRESHOLD", "pipeline", "str", "Project recall: cosine threshold", "Embedding similarity for a new paper to become a project candidate (voyage-4 scale, ~0.74).", pattern=r"^0?\.\d+$"),
     Field("HOT_ENABLED", "pipeline", "bool", "Hot lane", "Add popular papers (Hugging Face Daily Papers) to the library so they are scored, even when not fetched by category."),
@@ -203,6 +213,7 @@ def describe_settings() -> Dict[str, Any]:
         "fields": fields,
         "provider": {
             "chat": settings.CHAT_PROVIDER, "chat_key_configured": bool(settings.chat_api_key),
+            "chat_key_name": settings.chat_key_name, "chat_batch": settings.chat_supports_batch,
             "embeddings": settings.llm_provider, "embeddings_key_configured": bool(settings.llm_api_key),
         },
     }
@@ -261,29 +272,53 @@ class LLMConfig:
         return asdict(self)
 
 
-def _claude(value: Optional[str], key: str) -> str:
-    """Model ids from the old OpenRouter setup (e.g. deepseek/..., anthropic/claude-...) fall back to the default."""
+MODEL_KEYS = ("LLM_MODEL_STAGE1", "LLM_MODEL_STAGE2", "LLM_MODEL_SUMMARY", "LLM_MODEL_TRANSLATE")
+_FAMILY_LABEL = {"anthropic": "a Claude model (claude-...)", "openai": "an OpenAI model (gpt-..., o3, ...)",
+                 "gemini": "a Gemini model (gemini-...)"}
+
+
+def provider_default(key: str, provider: Optional[str] = None) -> str:
+    """Default model for a stage under a provider (Claude defaults for anthropic / openrouter)."""
+    provider = provider or settings.CHAT_PROVIDER
+    return PROVIDER_DEFAULTS.get(provider, {}).get(key) or Settings.model_fields[key].default
+
+
+def model_matches_provider(model: Optional[str], provider: Optional[str] = None) -> bool:
+    return model_family(model) == provider_family(provider or settings.CHAT_PROVIDER)
+
+
+def _model(value: Optional[str], key: str) -> str:
+    """
+    The configured model if it belongs to the selected CHAT_PROVIDER, else that provider's default
+    (old OpenRouter ids such as deepseek/..., or Claude ids after switching to OpenAI / Gemini).
+    """
     v = (value or "").strip()
-    return v if v.startswith("claude-") else Settings.model_fields[key].default
+    return v if model_matches_provider(v) else provider_default(key)
+
+
+def _claude(value: Optional[str], key: str) -> str:   # kept for older imports
+    return _model(value, key)
 
 
 def get_llm_config() -> LLMConfig:
     return LLMConfig(
-        stage1_model=_claude(settings.LLM_MODEL_STAGE1, "LLM_MODEL_STAGE1"),
-        stage2_model=_claude(settings.LLM_MODEL_STAGE2, "LLM_MODEL_STAGE2"),
-        summary_model=_claude(settings.LLM_MODEL_SUMMARY, "LLM_MODEL_SUMMARY"),
+        stage1_model=_model(settings.LLM_MODEL_STAGE1, "LLM_MODEL_STAGE1"),
+        stage2_model=_model(settings.LLM_MODEL_STAGE2, "LLM_MODEL_STAGE2"),
+        summary_model=_model(settings.LLM_MODEL_SUMMARY, "LLM_MODEL_SUMMARY"),
         score_threshold=int(settings.SCORE_THRESHOLD),
-        translate_model=_claude(settings.LLM_MODEL_TRANSLATE, "LLM_MODEL_TRANSLATE"),
+        translate_model=_model(settings.LLM_MODEL_TRANSLATE, "LLM_MODEL_TRANSLATE"),
     )
 
 
 def stale_model_warnings() -> List[str]:
-    """Settings still holding non-Claude ids (they are ignored and the default is used)."""
+    """Model settings that do not fit the selected CHAT_PROVIDER (they are ignored and a default is used)."""
+    fam = provider_family(settings.CHAT_PROVIDER)
     out = []
-    for key in ("LLM_MODEL_STAGE1", "LLM_MODEL_STAGE2", "LLM_MODEL_SUMMARY", "LLM_MODEL_TRANSLATE"):
+    for key in MODEL_KEYS:
         v = (getattr(settings, key) or "").strip()
-        if v and not v.startswith("claude-"):
-            out.append(f"{key}={v} is not a Claude model; using {Settings.model_fields[key].default} instead.")
+        if v and not model_matches_provider(v):
+            out.append(f"{key}={v} is not {_FAMILY_LABEL.get(fam, fam)} for CHAT_PROVIDER={settings.CHAT_PROVIDER}; "
+                       f"using {provider_default(key)} instead.")
     return out
 
 
@@ -293,21 +328,23 @@ def update_llm_config(
     summary_model: Optional[str] = None,
     translate_model: Optional[str] = None,
 ) -> Tuple[LLMConfig, List[str]]:
+    fam = provider_family(settings.CHAT_PROVIDER)
     values: Dict[str, Any] = {}
     for key, v in (("LLM_MODEL_STAGE1", stage1_model), ("LLM_MODEL_STAGE2", stage2_model),
                    ("LLM_MODEL_SUMMARY", summary_model), ("LLM_MODEL_TRANSLATE", translate_model)):
         if v:
-            if not v.strip().startswith("claude-"):
-                raise ValueError(f"{key} must be a Claude model id (claude-...), got {v}")
+            if not model_matches_provider(v.strip()):
+                raise ValueError(f"{key} must be {_FAMILY_LABEL.get(fam, fam)} for CHAT_PROVIDER="
+                                 f"{settings.CHAT_PROVIDER}, got {v}")
             values[key] = v.strip()
     _, warnings = update_settings(values)
     return get_llm_config(), warnings
 
 
-def llm_defaults() -> Dict[str, Any]:
+def llm_defaults(provider: Optional[str] = None) -> Dict[str, Any]:
     return {
-        "stage1": Settings.model_fields["LLM_MODEL_STAGE1"].default,
-        "stage2": Settings.model_fields["LLM_MODEL_STAGE2"].default,
-        "summary": Settings.model_fields["LLM_MODEL_SUMMARY"].default,
-        "translate": Settings.model_fields["LLM_MODEL_TRANSLATE"].default,
+        "stage1": provider_default("LLM_MODEL_STAGE1", provider),
+        "stage2": provider_default("LLM_MODEL_STAGE2", provider),
+        "summary": provider_default("LLM_MODEL_SUMMARY", provider),
+        "translate": provider_default("LLM_MODEL_TRANSLATE", provider),
     }

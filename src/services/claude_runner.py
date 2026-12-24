@@ -1,34 +1,33 @@
 """
-Claude API (Anthropic, direct) runner for the verdict pipeline.
+Chat-model runner for the verdict pipeline (the name is historical: it drives every CHAT_PROVIDER).
 
 - Requests carry a cacheable system prompt (instructions + profile, identical across papers) and a
-  per-paper user message; structured output via output_config.format (JSON schema).
-- run() sends a list of requests either through the Message Batches API (50% off, async, used by the
+  per-paper user message; structured output via a JSON schema.
+- run() sends a list of requests either through the provider's Batch API (50% off, async, used by the
   nightly worker) or in real time (on-demand deep reads, single papers). Batch requests that error,
   expire or are still pending after BATCH_MAX_WAIT_MINUTES are retried once in real time.
-- Every call is logged to the llmusage table with a cost computed from the Anthropic price list
-  (Anthropic does not return cost), halved for batch.
+- Providers (CHAT_PROVIDER):
+    anthropic   Claude API, Message Batches API                       (this module)
+    openrouter  Claude via OpenRouter's Anthropic-compatible endpoint, real time only (this module)
+    openai      Chat Completions + Batch API                          (openai_backend.py)
+    gemini      generateContent + Batch API (google-genai)            (gemini_backend.py)
+- Every call is logged to the llmusage table with a cost computed from the provider's list prices
+  (llm_pricing.py), halved for batch.
 """
 import asyncio
 import json
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from src.config import settings
+from src.services.llm_pricing import CLAUDE_PRICES, LONG_CONTEXT
+from src.services.llm_pricing import estimate_cost as _estimate_cost
 
-# USD per 1M tokens: (input, output, cache read). Cache writes (5-minute TTL) cost 1.25x input.
-PRICES: Dict[str, tuple] = {
-    "claude-haiku-5-5": (0.10, 0.50, 0.01),
-    "claude-sonnet-5-5": (2.00, 10.00, 0.10),
-    "claude-sonnet-5": (2.00, 10.00, 0.20),
-    "claude-opus-5-5": (4.00, 20.00, 0.20),
-    "claude-opus-5": (5.00, 25.00, 0.50),
-    "claude-fable-5-2": (8.00, 40.00, 0.20),
-    "claude-haiku-4-5": (1.00, 5.00, 0.10),
-}
-HAIKU_55_LONG = (0.50, 2.50, 0.05)  # Claude Haiku 5.5 prompts over 100K tokens
+# USD per 1M tokens: (input, output, cache read) for the Claude models (kept for existing imports).
+PRICES: Dict[str, tuple] = CLAUDE_PRICES
+HAIKU_55_LONG = LONG_CONTEXT["claude-haiku-5-5"][1]  # Claude Haiku 5.5 prompts over 100K tokens
 
 
 OPENROUTER_ANTHROPIC_URL = "https://openrouter.ai/api"   # OpenRouter's Anthropic-compatible Messages endpoint
@@ -42,13 +41,20 @@ def openrouter_model_id(model: str) -> str:
     return f"anthropic/{m.group(1)}-{m.group(2)}.{m.group(3)}" if m else f"anthropic/{model}"
 
 
-def make_client(max_retries: int = 4):
-    """Async Anthropic-SDK client for the configured CHAT_PROVIDER."""
+def make_client(max_retries: int = 4, provider: Optional[str] = None, api_key: Optional[str] = None):
+    """Async SDK client for a CHAT_PROVIDER (default: the configured one)."""
+    provider = provider or settings.CHAT_PROVIDER
+    if provider == "openai":
+        from src.services.openai_backend import make_openai_client
+        return make_openai_client(max_retries=max_retries, api_key=api_key)
+    if provider == "gemini":
+        from src.services.gemini_backend import make_gemini_client
+        return make_gemini_client(max_retries=max_retries, api_key=api_key)
     import anthropic
-    if settings.CHAT_PROVIDER == "openrouter":
-        return anthropic.AsyncAnthropic(api_key=settings.OPENROUTER_API_KEY, base_url=OPENROUTER_ANTHROPIC_URL,
+    if provider == "openrouter":
+        return anthropic.AsyncAnthropic(api_key=api_key or settings.OPENROUTER_API_KEY, base_url=OPENROUTER_ANTHROPIC_URL,
                                         max_retries=max_retries)
-    return anthropic.AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY, max_retries=max_retries)
+    return anthropic.AsyncAnthropic(api_key=api_key or settings.ANTHROPIC_API_KEY, max_retries=max_retries)
 
 
 def is_claude_model(model: Optional[str]) -> bool:
@@ -56,18 +62,8 @@ def is_claude_model(model: Optional[str]) -> bool:
 
 
 def estimate_cost(model: str, usage: Dict[str, int], batch: bool = False) -> Optional[float]:
-    price = PRICES.get(model)
-    if price is None:
-        return None
-    inp = usage.get("input_tokens", 0)
-    cw = usage.get("cache_creation_input_tokens", 0)
-    cr = usage.get("cache_read_input_tokens", 0)
-    out = usage.get("output_tokens", 0)
-    if model == "claude-haiku-5-5" and inp + cw + cr > 100_000:
-        price = HAIKU_55_LONG
-    p_in, p_out, p_cr = price
-    cost = (inp * p_in + cw * p_in * 1.25 + cr * p_cr + out * p_out) / 1_000_000
-    return cost * (0.5 if batch else 1.0)
+    """List-price cost of one call (any provider); None for unknown models."""
+    return _estimate_cost(model, usage, batch=batch)
 
 
 @dataclass
@@ -79,10 +75,11 @@ class ClaudeRequest:
     user: str
     schema: Optional[dict] = None    # JSON schema for structured output
     max_tokens: int = 16000
-    effort: Optional[str] = None     # output_config.effort
+    effort: Optional[str] = None     # reasoning effort (Claude output_config.effort; mapped for OpenAI / Gemini)
     paper_id: Optional[str] = None
 
     def params(self) -> Dict[str, Any]:
+        """Anthropic Messages API parameters (Claude API / OpenRouter)."""
         p: Dict[str, Any] = {
             "model": openrouter_model_id(self.model) if settings.CHAT_PROVIDER == "openrouter" else self.model,
             "max_tokens": self.max_tokens,
@@ -114,12 +111,27 @@ class ClaudeResult:
         return self.error is None and (self.data is not None or self.text is not None)
 
 
+def empty_usage() -> Dict[str, int]:
+    return {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+
+
 def _usage_dict(usage: Any) -> Dict[str, int]:
     if usage is None:
         return {}
     d = usage.model_dump() if hasattr(usage, "model_dump") else dict(usage)
     return {k: int(d.get(k) or 0) for k in ("input_tokens", "output_tokens",
                                              "cache_creation_input_tokens", "cache_read_input_tokens")}
+
+
+def finish_text(req: ClaudeRequest, res: ClaudeResult, text: Optional[str]) -> ClaudeResult:
+    """Set the text and, for structured requests, the parsed JSON (shared by every provider)."""
+    res.text = text
+    if req.schema is not None:
+        try:
+            res.data = json.loads(text or "")
+        except (json.JSONDecodeError, TypeError) as e:
+            res.error = f"invalid JSON: {e}"
+    return res
 
 
 def _parse_message(req: ClaudeRequest, msg: Any, batch: bool) -> ClaudeResult:
@@ -132,28 +144,23 @@ def _parse_message(req: ClaudeRequest, msg: Any, batch: bool) -> ClaudeResult:
         res.error = "max_tokens"
         return res
     text = next((b.text for b in (msg.content or []) if getattr(b, "type", None) == "text"), None)
-    res.text = text
-    if req.schema is not None:
-        try:
-            res.data = json.loads(text or "")
-        except (json.JSONDecodeError, TypeError) as e:
-            res.error = f"invalid JSON: {e}"
-    return res
+    return finish_text(req, res, text)
 
 
-def _record(req: ClaudeRequest, res: ClaudeResult, latency_ms: Optional[int]) -> None:
+def _record(req: ClaudeRequest, res: ClaudeResult, latency_ms: Optional[int], provider: Optional[str] = None) -> None:
     """Persist one call to llmusage. Never raises."""
     try:
         from sqlmodel import Session
         from src.database import engine
         from src.models import LLMUsage
+        provider = provider or settings.CHAT_PROVIDER
         u = res.usage
         prompt = u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0)
         out = u.get("output_tokens", 0)
         with Session(engine) as session:
             session.add(LLMUsage(
                 paper_id=req.paper_id, task=req.task,
-                model=req.model + (" (batch)" if res.batch else "") + (" (openrouter)" if settings.CHAT_PROVIDER == "openrouter" else ""),
+                model=req.model + (" (batch)" if res.batch else "") + (" (openrouter)" if provider == "openrouter" else ""),
                 prompt_tokens=prompt, completion_tokens=out, total_tokens=prompt + out,
                 cost=estimate_cost(req.model, u, batch=res.batch), cost_estimated=True,
                 latency_ms=latency_ms, success=res.ok,
@@ -166,19 +173,114 @@ def _record(req: ClaudeRequest, res: ClaudeResult, latency_ms: Optional[int]) ->
 LogFn = Optional[Callable[[str], Awaitable[None]]]
 
 
+# ---------------------------------------------------------------------------- provider backends
+class ChatBackend:
+    """
+    One provider's API. The runner owns the flow (concurrency, polling, timeout, retry, usage logging);
+    a backend only translates requests and results.
+
+      call(req)                 one real-time request -> ClaudeResult
+      groups(by_cid)            split a batch into separately submitted jobs (e.g. one model per job)
+      submit(group)             create one batch job -> job id
+      poll(job_id)              -> (terminal, job)
+      cancel(job_id)
+      results(job, by_cid)      async iterator of (custom_id, ClaudeResult) for a terminal job
+    """
+    provider = "anthropic"
+    supports_batch = True
+
+    def __init__(self, client: Any):
+        self.client = client
+
+    async def call(self, req: ClaudeRequest) -> ClaudeResult:
+        raise NotImplementedError
+
+    def groups(self, by_cid: Dict[str, ClaudeRequest]) -> List[Dict[str, ClaudeRequest]]:
+        return [by_cid]
+
+    def groups_by_model(self, by_cid: Dict[str, ClaudeRequest]) -> List[Dict[str, ClaudeRequest]]:
+        out: Dict[str, Dict[str, ClaudeRequest]] = {}
+        for cid, r in by_cid.items():
+            out.setdefault(r.model, {})[cid] = r
+        return list(out.values())
+
+    async def submit(self, group: Dict[str, ClaudeRequest]) -> str:
+        raise NotImplementedError
+
+    async def poll(self, job_id: str) -> Tuple[bool, Any]:
+        raise NotImplementedError
+
+    async def cancel(self, job_id: str) -> None:
+        raise NotImplementedError
+
+    def results(self, job: Any, by_cid: Dict[str, ClaudeRequest]) -> AsyncIterator[Tuple[str, ClaudeResult]]:
+        raise NotImplementedError
+
+
+class AnthropicBackend(ChatBackend):
+    """Claude API (Messages + Message Batches) and OpenRouter's Anthropic-compatible endpoint."""
+
+    def __init__(self, client: Any, provider: str = "anthropic"):
+        super().__init__(client)
+        self.provider = provider
+        self.supports_batch = provider != "openrouter"   # OpenRouter has no Message Batches API
+
+    async def call(self, req: ClaudeRequest) -> ClaudeResult:
+        # Streaming keeps long outputs (deep reads) clear of HTTP timeouts.
+        async with self.client.messages.stream(**req.params()) as stream:
+            msg = await stream.get_final_message()
+        return _parse_message(req, msg, batch=False)
+
+    async def submit(self, group: Dict[str, ClaudeRequest]) -> str:
+        batch = await self.client.messages.batches.create(
+            requests=[{"custom_id": cid, "params": r.params()} for cid, r in group.items()])
+        return batch.id
+
+    async def poll(self, job_id: str) -> Tuple[bool, Any]:
+        batch = await self.client.messages.batches.retrieve(job_id)
+        return batch.processing_status == "ended", batch
+
+    async def cancel(self, job_id: str) -> None:
+        await self.client.messages.batches.cancel(job_id)
+
+    async def results(self, job: Any, by_cid: Dict[str, ClaudeRequest]):
+        entries = await self.client.messages.batches.results(job.id)
+        async for entry in entries:
+            req = by_cid.get(entry.custom_id)
+            if req is None:
+                continue
+            if entry.result.type == "succeeded":
+                yield entry.custom_id, _parse_message(req, entry.result.message, batch=True)
+            else:
+                yield entry.custom_id, ClaudeResult(key=req.key, error=f"batch {entry.result.type}", batch=True)
+
+
+def make_backend(provider: str, client: Any = None, api_key: Optional[str] = None) -> ChatBackend:
+    if provider == "openai":
+        from src.services.openai_backend import OpenAIBackend
+        return OpenAIBackend(client if client is not None else make_client(provider=provider, api_key=api_key))
+    if provider == "gemini":
+        from src.services.gemini_backend import GeminiBackend
+        return GeminiBackend(client if client is not None else make_client(provider=provider, api_key=api_key))
+    return AnthropicBackend(client if client is not None else make_client(provider=provider, api_key=api_key), provider)
+
+
+# ---------------------------------------------------------------------------- runner
 class ClaudeRunner:
     MAX_POLL_ERRORS = 40   # consecutive failed status checks (~20 min at the default poll) before giving up
 
     def __init__(self, api_key: Optional[str] = None, use_batch: Optional[bool] = None,
                  max_wait_minutes: Optional[int] = None, poll_seconds: float = 30.0,
-                 concurrency: int = 6, client: Any = None):
+                 concurrency: int = 6, client: Any = None, provider: Optional[str] = None):
+        self.provider = provider or settings.CHAT_PROVIDER
+        self.backend = make_backend(self.provider, client, api_key)
+        self.client = self.backend.client
         self.use_batch = settings.LLM_USE_BATCH if use_batch is None else use_batch
-        if settings.CHAT_PROVIDER == "openrouter":
-            self.use_batch = False   # OpenRouter has no Message Batches API
+        if not self.backend.supports_batch:
+            self.use_batch = False
         self.max_wait = 60 * (settings.BATCH_MAX_WAIT_MINUTES if max_wait_minutes is None else max_wait_minutes)
         self.poll_seconds = poll_seconds
         self.concurrency = concurrency
-        self.client = client if client is not None else make_client()
 
     async def _log(self, log: LogFn, msg: str) -> None:
         if log:
@@ -190,13 +292,10 @@ class ClaudeRunner:
     async def _one(self, req: ClaudeRequest) -> ClaudeResult:
         t0 = time.monotonic()
         try:
-            # Streaming keeps long outputs (deep reads) clear of HTTP timeouts.
-            async with self.client.messages.stream(**req.params()) as stream:
-                msg = await stream.get_final_message()
-            res = _parse_message(req, msg, batch=False)
+            res = await self.backend.call(req)
         except Exception as e:
             res = ClaudeResult(key=req.key, error=f"{type(e).__name__}: {e}"[:500])
-        _record(req, res, int((time.monotonic() - t0) * 1000))
+        _record(req, res, int((time.monotonic() - t0) * 1000), self.provider)
         return res
 
     async def run_realtime(self, reqs: List[ClaudeRequest]) -> Dict[str, ClaudeResult]:
@@ -209,61 +308,88 @@ class ClaudeRunner:
         return {r.key: r for r in results}
 
     # ------------------------------------------------------------------ batch
+    async def _poll_once(self, job_id: str, log: LogFn, errors: Dict[str, int]) -> Tuple[bool, Any]:
+        try:
+            done, job = await self.backend.poll(job_id)
+            errors[job_id] = 0
+            return done, job
+        except Exception as e:
+            # A network blip must not drop a submitted (and billed) batch for a real-time re-run.
+            errors[job_id] = errors.get(job_id, 0) + 1
+            if errors[job_id] == 1:
+                await self._log(log, f"  - Batch {job_id}: status check failed ({type(e).__name__}: {e}); retrying")
+            if errors[job_id] >= self.MAX_POLL_ERRORS:
+                raise
+            return False, None
+
     async def run_batch(self, reqs: List[ClaudeRequest], log: LogFn = None) -> Dict[str, ClaudeResult]:
         by_cid = {f"r{i}": r for i, r in enumerate(reqs)}   # custom_id must match ^[a-zA-Z0-9_-]{1,64}$
-        batch = await self.client.messages.batches.create(
-            requests=[{"custom_id": cid, "params": r.params()} for cid, r in by_cid.items()])
-        await self._log(log, f"  - Submitted batch {batch.id} ({len(reqs)} requests, {reqs[0].task if reqs else ''})")
-        t0 = time.monotonic()
-        errors = 0
-        while True:
+        groups = self.backend.groups(by_cid)
+        pending: List[str] = []
+        failed_submit: Optional[Exception] = None
+        for group in groups:
             try:
-                batch = await self.client.messages.batches.retrieve(batch.id)
-                errors = 0
+                job_id = await self.backend.submit(group)
             except Exception as e:
-                # A network blip must not drop a submitted (and billed) batch for a real-time re-run.
-                errors += 1
-                if errors == 1:
-                    await self._log(log, f"  - Batch {batch.id}: status check failed ({type(e).__name__}: {e}); retrying")
-                if errors >= self.MAX_POLL_ERRORS:
-                    raise
-                await asyncio.sleep(self.poll_seconds)
+                failed_submit = e
+                if len(groups) > 1:
+                    await self._log(log, f"  - Batch submission of {len(group)} request(s) failed ({e}); they run in real time")
                 continue
-            if batch.processing_status == "ended":
+            pending.append(job_id)
+            first = next(iter(group.values()))
+            await self._log(log, f"  - Submitted batch {job_id} ({len(group)} requests, {first.task}"
+                                 f"{', ' + first.model if len(groups) > 1 else ''})")
+        if not pending and failed_submit is not None:
+            raise failed_submit
+
+        t0 = time.monotonic()
+        errors: Dict[str, int] = {}
+        finished: Dict[str, Any] = {}
+        while pending:
+            for job_id in list(pending):
+                done, job = await self._poll_once(job_id, log, errors)
+                if done:
+                    finished[job_id] = job
+                    pending.remove(job_id)
+            if not pending:
                 break
             if time.monotonic() - t0 > self.max_wait:
-                await self._log(log, f"  - Batch {batch.id} still running after {self.max_wait // 60} min; cancelling")
-                try:
-                    await self.client.messages.batches.cancel(batch.id)
-                except Exception:
-                    pass
+                for job_id in pending:
+                    await self._log(log, f"  - Batch {job_id} still running after {self.max_wait // 60} min; cancelling")
+                    try:
+                        await self.backend.cancel(job_id)
+                    except Exception:
+                        pass
                 # wait briefly for the cancellation to settle so finished results can still be read
                 for _ in range(20):
                     await asyncio.sleep(min(self.poll_seconds, 15))
-                    batch = await self.client.messages.batches.retrieve(batch.id)
-                    if batch.processing_status == "ended":
+                    for job_id in list(pending):
+                        try:
+                            done, job = await self.backend.poll(job_id)
+                        except Exception:
+                            continue
+                        if done:
+                            finished[job_id] = job
+                            pending.remove(job_id)
+                    if not pending:
                         break
                 break
             await asyncio.sleep(self.poll_seconds)
 
         out: Dict[str, ClaudeResult] = {}
-        if batch.processing_status == "ended":
+        for job_id, job in finished.items():
             for attempt in range(3):
                 try:
-                    results = await self.client.messages.batches.results(batch.id)
-                    async for entry in results:
-                        req = by_cid.get(entry.custom_id)
+                    async for cid, res in self.backend.results(job, by_cid):
+                        req = by_cid.get(cid)
                         if req is None or req.key in out:
                             continue
-                        if entry.result.type == "succeeded":
-                            res = _parse_message(req, entry.result.message, batch=True)
-                        else:
-                            res = ClaudeResult(key=req.key, error=f"batch {entry.result.type}", batch=True)
-                        _record(req, res, None)
+                        res.key, res.batch = req.key, True
+                        _record(req, res, None, self.provider)
                         out[req.key] = res
                     break
                 except Exception as e:  # results stream cut off: read it again, keeping what arrived
-                    await self._log(log, f"  - Batch {batch.id}: reading results failed ({type(e).__name__}: {e})")
+                    await self._log(log, f"  - Batch {job_id}: reading results failed ({type(e).__name__}: {e})")
                     await asyncio.sleep(min(self.poll_seconds, 15) * (attempt + 1))
         # retry anything missing or failed (except refusals) once in real time
         retry = [r for r in reqs if r.key not in out or (out[r.key].error and out[r.key].error != "refusal")]
@@ -277,6 +403,8 @@ class ClaudeRunner:
         if not reqs:
             return {}
         use_batch = self.use_batch if batch is None else batch
+        if use_batch and not self.backend.supports_batch:
+            use_batch = False
         if use_batch:
             try:
                 return await self.run_batch(reqs, log)

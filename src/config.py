@@ -1,6 +1,10 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import List
 
+CHAT_KEY_NAMES = {"anthropic": "ANTHROPIC_API_KEY", "openrouter": "OPENROUTER_API_KEY",
+                  "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY"}
+
+
 class Settings(BaseSettings):
     DATABASE_URL: str = "sqlite:///data/paper_agent.db"
 
@@ -19,13 +23,19 @@ class Settings(BaseSettings):
     # screen (relevance tier) -> review (verdict + affiliations) -> deep read (final verdict, TL;DR,
     # paragraph notes, claim flags) + translation. See services/verdict_pipeline.py.
     ANTHROPIC_API_KEY: str | None = None
-    CHAT_PROVIDER: str = "anthropic"   # "anthropic" (Claude API, Batch API available) | "openrouter" (real time only)
+    # "anthropic" (Claude API) | "openrouter" (Claude via OpenRouter, real time only) | "openai" | "gemini".
+    # anthropic, openai and gemini all have a 50%-off Batch API used by the nightly run.
+    CHAT_PROVIDER: str = "anthropic"
+    OPENAI_API_KEY: str | None = None
+    OPENAI_BASE_URL: str | None = None   # empty = SDK default (https://api.openai.com/v1)
+    GEMINI_API_KEY: str | None = None
     SCREEN_MIN_RELEVANCE: int = 4      # screen relevance needed to go on to review
     LLM_MODEL_TRANSLATE: str = "claude-haiku-5-5"
-    LLM_USE_BATCH: bool = True         # nightly runs go through the Message Batches API (50% off)
+    LLM_USE_BATCH: bool = True         # nightly runs go through the provider's Batch API (50% off)
     BATCH_MAX_WAIT_MINUTES: int = 240  # after this, unfinished batch requests are retried in real time
     FIGURE_DIR: str | None = None      # PDF crops of broken figures/tables; default: "figures" next to the SQLite DB
-    # Spend guard for the Claude API key (list-price estimate from the llmusage table, batch discount included).
+    # Spend guard for the chat models of any provider (list-price estimate from the llmusage table, batch
+    # discount included). The names keep their historical CLAUDE_ prefix.
     CLAUDE_MONTHLY_BUDGET: int = 80      # USD per billing cycle; stages are skipped once it is used up
     CLAUDE_BUDGET_RESET_DAY: int = 1       # day of month the billing cycle (and the included credits) resets
     DEEP_READ_MAX_PER_RUN: int = 12        # nightly cap on deep reads (must_read first, then by score)
@@ -79,13 +89,18 @@ class Settings(BaseSettings):
         return self.OPENROUTER_BASE_URL
 
     @property
-    def chat_api_key(self) -> str | None:
-        """Key for the chat models of the selected CHAT_PROVIDER."""
-        return self.OPENROUTER_API_KEY if self.CHAT_PROVIDER == "openrouter" else self.ANTHROPIC_API_KEY
+    def chat_key_name(self) -> str:
+        """Name of the setting that holds the key for the selected CHAT_PROVIDER."""
+        return CHAT_KEY_NAMES.get(self.CHAT_PROVIDER, "ANTHROPIC_API_KEY")
 
     @property
-    def chat_key_name(self) -> str:
-        return "OPENROUTER_API_KEY" if self.CHAT_PROVIDER == "openrouter" else "ANTHROPIC_API_KEY"
+    def chat_api_key(self) -> str | None:
+        """Key for the chat models of the selected CHAT_PROVIDER."""
+        return getattr(self, self.chat_key_name, None)
+
+    @property
+    def chat_supports_batch(self) -> bool:
+        return self.CHAT_PROVIDER in ("anthropic", "openai", "gemini")
 
     @property
     def figure_dir(self) -> str:

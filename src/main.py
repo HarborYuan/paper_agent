@@ -658,20 +658,24 @@ async def project_suggestions(key: str, k: int = 20):
 
 
 @api.get("/claude/models")
-def list_claude_models():
-    """Claude models for the selected CHAT_PROVIDER, with list prices (USD per 1M tokens)."""
-    from src.services.claude_runner import PRICES
-    names = {"claude-haiku-5-5": "Claude Haiku 5.5", "claude-sonnet-5-5": "Claude Sonnet 5.5", "claude-sonnet-5": "Claude Sonnet 5",
-             "claude-opus-5-5": "Claude Opus 5.5", "claude-opus-5": "Claude Opus 5", "claude-fable-5-2": "Claude Fable 5.2",
-             "claude-haiku-4-5": "Claude Haiku 4.5"}
-    return {"key_configured": bool(settings.chat_api_key), "provider": settings.CHAT_PROVIDER,
-            "models": [{"id": k, "name": names.get(k, k), "prompt_price_per_m": v[0], "completion_price_per_m": v[1]}
-                       for k, v in PRICES.items()]}
+def list_claude_models(provider: Optional[str] = None):
+    """
+    Chat models for a CHAT_PROVIDER (default: the selected one), with list prices (USD per 1M tokens).
+    `by_provider` lists every provider's models so the Settings page can switch providers before saving.
+    """
+    from src.services.llm_pricing import PROVIDERS, catalog
+    from src.config import CHAT_KEY_NAMES
+    provider = provider or settings.CHAT_PROVIDER
+    if provider not in PROVIDERS:
+        raise HTTPException(status_code=400, detail=f"provider must be one of {PROVIDERS}")
+    return {"key_configured": bool(getattr(settings, CHAT_KEY_NAMES[provider], None)), "provider": provider,
+            "models": catalog(provider), "by_provider": {p: catalog(p) for p in PROVIDERS},
+            "defaults": {p: llm_defaults(p) for p in PROVIDERS}}
 
 
 @api.get("/claude/budget")
 def get_claude_budget():
-    """Claude API spend this billing cycle vs CLAUDE_MONTHLY_BUDGET (list-price estimate)."""
+    """Chat-model spend (any CHAT_PROVIDER) this billing cycle vs CLAUDE_MONTHLY_BUDGET (list-price estimate)."""
     return claude_budget.status()
 
 
@@ -1118,7 +1122,7 @@ def get_llm_settings():
 
 @api.put("/settings/llm")
 async def put_model_settings(update: LLMSettingsUpdate):
-    """Update the Claude models (ids must start with claude-). Written to the env file, used by the next run."""
+    """Update the chat models (ids must fit CHAT_PROVIDER: claude-*, gpt-* / o*, or gemini-*). Written to the env file, used by the next run."""
     try:
         cfg, warnings = update_llm_config(
             stage1_model=update.stage1_model, stage2_model=update.stage2_model, summary_model=update.summary_model,

@@ -17,6 +17,25 @@ const TASK_META = {
     affiliation: { label: 'Affiliation (legacy)' },
 };
 
+// Chat providers: [CHAT_PROVIDER value, tab label, key setting, key label]
+const PROVIDERS = [
+    ['anthropic', 'Claude API', 'ANTHROPIC_API_KEY', 'Anthropic key'],
+    ['openrouter', 'OpenRouter', 'OPENROUTER_API_KEY', 'OpenRouter key'],
+    ['openai', 'OpenAI', 'OPENAI_API_KEY', 'OpenAI key'],
+    ['gemini', 'Gemini', 'GEMINI_API_KEY', 'Gemini key'],
+];
+const PROVIDER_BY_ID = Object.fromEntries(PROVIDERS.map(p => [p[0], p]));
+const MODEL_KEYS = { LLM_MODEL_STAGE1: 'stage1', LLM_MODEL_STAGE2: 'stage2', LLM_MODEL_SUMMARY: 'summary', LLM_MODEL_TRANSLATE: 'translate' };
+// Which API a model id belongs to (OpenRouter serves the Claude ids).
+const modelFamily = (id) => {
+    const m = (id || '').replace(/^models\//, '');
+    if (m.startsWith('claude-')) return 'anthropic';
+    if (m.startsWith('gemini-')) return 'gemini';
+    if (/^(gpt-|chatgpt-|o\d)/.test(m)) return 'openai';
+    return null;
+};
+const providerFamily = (p) => (p === 'openrouter' ? 'anthropic' : p);
+
 const fmtUSD = (v, digits = 4) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : `$${Number(v).toFixed(digits)}`;
 const fmtNum = (v) => (v === null || v === undefined) ? '—' : Number(v).toLocaleString();
 
@@ -61,12 +80,13 @@ export default function Settings() {
     }, [embStatus?.backfill?.running, loadEmb]);
 
     // Claude (verdict pipeline)
-    const [claudeModels, setClaudeModels] = useState([]);
+    const [modelCatalog, setModelCatalog] = useState({ by_provider: {}, defaults: {} });
     const [budget, setBudget] = useState(null);
     const loadClaude = useCallback(async () => {
         try {
             const [m, b] = await Promise.all([axios.get(`${API_URL}/claude/models`), axios.get(`${API_URL}/claude/budget`)]);
-            setClaudeModels(m.data.models || []); setBudget(b.data);
+            setModelCatalog({ by_provider: m.data.by_provider || { [m.data.provider]: m.data.models || [] }, defaults: m.data.defaults || {} });
+            setBudget(b.data);
         } catch (e) { console.error(e); }
     }, []);
 
@@ -145,10 +165,24 @@ export default function Settings() {
     // ---- helpers for the env-backed fields --------------------------------------------------------
     const fieldByKey = Object.fromEntries((allSettings?.fields || []).map(f => [f.key, f]));
     const valueOf = (k) => (cfgDraft[k] !== undefined ? cfgDraft[k] : fieldByKey[k]?.value);
-    const anthropicOk = !!fieldByKey.ANTHROPIC_API_KEY?.configured;
     const openrouterOk = !!fieldByKey.OPENROUTER_API_KEY?.configured;
     const chatProvider = valueOf('CHAT_PROVIDER') || 'anthropic';
-    const chatOk = chatProvider === 'openrouter' ? openrouterOk : anthropicOk;
+    const [, providerLabel, chatKeyName, chatKeyLabel] = PROVIDER_BY_ID[chatProvider] || PROVIDERS[0];
+    const chatOk = !!fieldByKey[chatKeyName]?.configured || !!cfgDraft[chatKeyName];
+    const chatBatch = chatProvider !== 'openrouter';
+    const providerModels = modelCatalog.by_provider[chatProvider] || [];
+    const providerDefaults = modelCatalog.defaults[chatProvider] || {};
+
+    // Switching provider also moves every stage model that does not fit the new provider to its default.
+    const selectProvider = (p) => setCfgDraft(d => {
+        const n = { ...d, CHAT_PROVIDER: p };
+        const defs = modelCatalog.defaults[p] || {};
+        for (const [key, short] of Object.entries(MODEL_KEYS)) {
+            const cur = d[key] !== undefined ? d[key] : fieldByKey[key]?.value;
+            if (modelFamily(cur) !== providerFamily(p) && defs[short]) n[key] = defs[short];
+        }
+        return n;
+    });
     const nDirty = Object.keys(cfgDraft).length;
 
     const F = (key, extra = {}) => {
@@ -170,7 +204,9 @@ export default function Settings() {
         const f = fieldByKey[key];
         if (!f) return null;
         const val = valueOf(key) || '';
-        const known = claudeModels.find(m => m.id === val);
+        const known = providerModels.find(m => m.id === val);
+        const fits = modelFamily(val) === providerFamily(chatProvider);
+        const fallback = providerDefaults[MODEL_KEYS[key]];
         const dirty = cfgDraft[key] !== undefined;
         return (
             <div key={key} className="pa-field">
@@ -181,8 +217,8 @@ export default function Settings() {
                 <p className="desc">{hint}</p>
                 <select value={val} onChange={e => setCfgDraft(d => ({ ...d, [key]: e.target.value }))}
                     className={`pa-input mono ${dirty ? 'dirty' : ''}`}>
-                    {!known && <option value={val}>{val || '— select —'} {val ? '(not a Claude model)' : ''}</option>}
-                    {claudeModels.map(m => <option key={m.id} value={m.id}>{m.id} · {m.name}</option>)}
+                    {!known && <option value={val}>{val || '— select —'} {val && !fits ? `(not a ${providerLabel} model — uses ${fallback || 'the default'})` : ''}</option>}
+                    {providerModels.map(m => <option key={m.id} value={m.id}>{m.id === m.name ? m.id : `${m.id} · ${m.name}`}</option>)}
                 </select>
             </div>
         );
@@ -203,12 +239,13 @@ export default function Settings() {
                         <div className="pa-controls pa-status">
                             <span className="pa-meta">Chat models via</span>
                             <div className="pa-tabs" role="group" aria-label="Chat provider">
-                                {[['anthropic', 'Claude API'], ['openrouter', 'OpenRouter']].map(([v, label]) => (
-                                    <button key={v} type="button" onClick={() => setCfgDraft(d => ({ ...d, CHAT_PROVIDER: v }))}
+                                {PROVIDERS.map(([v, label]) => (
+                                    <button key={v} type="button" onClick={() => selectProvider(v)}
                                         className={chatProvider === v ? 'on' : ''}>{label}</button>
                                 ))}
                             </div>
-                            <Chip ok={chatOk}>{chatProvider === 'openrouter' ? 'OpenRouter key' : 'Anthropic key'} {chatOk ? 'configured' : 'missing'}</Chip>
+                            <Chip ok={chatOk}>{chatKeyLabel} {chatOk ? 'configured' : 'missing'}</Chip>
+                            <Chip ok={chatBatch}>Batch API {chatBatch ? 'available' : 'n/a (real time)'}</Chip>
                             <Chip ok={openrouterOk}>Embeddings → OpenRouter {openrouterOk ? '' : '(no key)'}</Chip>
                             {budget && <Chip ok={budget.remaining > 0}>${budget.spent.toFixed(2)} / ${budget.budget} this cycle</Chip>}
                         </div>
@@ -245,13 +282,15 @@ export default function Settings() {
                                         <b>${budget.spent.toFixed(2)} / ${budget.budget}</b>
                                     </div>
                                     <div className={`bar ${spentPct > 90 ? 'over' : ''}`}><span style={{ width: `${spentPct}%` }} /></div>
-                                    <p className="desc">List-price estimate from the call log. When it is used up, stages are trimmed or skipped and the papers wait for the next cycle; on-demand deep reads are refused.</p>
+                                    <p className="desc">List-price estimate of chat-model calls (any provider, batch discount included) from the call log. When it is used up, stages are trimmed or skipped and the papers wait for the next cycle; on-demand deep reads are refused.</p>
                                 </div>
                             )}
                             <Grid>
                                 {F('CLAUDE_MONTHLY_BUDGET')}
                                 {F('CLAUDE_BUDGET_RESET_DAY')}
-                                {F('LLM_USE_BATCH', chatProvider === 'openrouter' ? { description: 'Claude API only — OpenRouter has no Batch API, so calls run in real time (full price).' } : {})}
+                                {F('LLM_USE_BATCH', chatBatch
+                                    ? { description: `${providerLabel} Batch API: 50% cheaper; results usually within an hour (up to 24 h), unfinished requests are retried in real time.` }
+                                    : { description: 'Not available with OpenRouter (no Batch API), so calls run in real time (full price).' })}
                                 {F('BATCH_MAX_WAIT_MINUTES')}
                             </Grid>
                         </Card>
@@ -307,10 +346,12 @@ export default function Settings() {
                             <Grid>
                                 {F('ANTHROPIC_API_KEY', { description: 'Claude Console key — chat models when "Claude API" is selected (Batch API, subscription credits).' })}
                                 {F('OPENROUTER_API_KEY', { description: 'Embeddings (always), and chat models when "OpenRouter" is selected.' })}
+                                {F('OPENAI_API_KEY', { description: 'OpenAI platform key — chat models when "OpenAI" is selected (Batch API).' })}
+                                {F('GEMINI_API_KEY', { description: 'Google AI Studio key — chat models when "Gemini" is selected (Batch API).' })}
                             </Grid>
                             <details className="pa-more-box">
-                                <summary><ChevronDown size={12} className="chev" /> OpenRouter endpoint</summary>
-                                <div className="in"><Grid>{F('OPENROUTER_BASE_URL')}</Grid></div>
+                                <summary><ChevronDown size={12} className="chev" /> Endpoints</summary>
+                                <div className="in"><Grid>{F('OPENROUTER_BASE_URL')}{F('OPENAI_BASE_URL')}</Grid></div>
                             </details>
                         </Card>
 
