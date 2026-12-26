@@ -347,19 +347,33 @@ def _gresp(text, finish="STOP", prompt=1000, cached=400, out=150, thoughts=50):
 
 
 class GeminiServer:
-    """Minimal fake of the Gemini REST API (generateContent, inline batchGenerateContent, batches.get/cancel)."""
+    """
+    Minimal fake of the Gemini REST API (generateContent, batchGenerateContent from an uploaded JSONL file,
+    batches.get/cancel). files.upload / download are replaced on the client (the resumable upload is not mocked).
+    """
 
     def __init__(self, answer=lambda req: _gresp(json.dumps(REVIEW_JSON)), state="BATCH_STATE_SUCCEEDED",
                  fail_keys=(), drop_keys=()):
         self.answer, self.state = answer, state
         self.fail_keys, self.drop_keys = set(fail_keys), set(drop_keys)
-        self.calls, self.jobs, self.cancelled = [], {}, []
+        self.calls, self.jobs, self.cancelled, self.files = [], {}, [], {}
 
     def client(self):
         from google import genai
         from google.genai import types
-        return genai.Client(api_key="g-test", http_options=types.HttpOptions(
+        client = genai.Client(api_key="g-test", http_options=types.HttpOptions(
             httpx_async_client=httpx.AsyncClient(transport=httpx.MockTransport(self.handle))))
+
+        async def upload(file, config):
+            name = f"files/in{len(self.files)}"
+            self.files[name] = file.read()
+            return SimpleNamespace(name=name)
+
+        async def download(file):
+            return self.files[file]
+        client.aio._files = SimpleNamespace(upload=upload, download=download)
+        assert client.aio.files.upload is upload
+        return client
 
     def _job(self, name):
         j = self.jobs[name]
@@ -367,14 +381,16 @@ class GeminiServer:
         if j["state"] in ("BATCH_STATE_SUCCEEDED", "BATCH_STATE_CANCELLED"):
             out = []
             for req in j["requests"]:
-                key = req.get("metadata", {}).get("key")
+                key = req["key"]
                 if key in self.drop_keys:
                     continue
                 if key in self.fail_keys:
-                    out.append({"error": {"code": 400, "message": "bad"}, "metadata": {"key": key}})
+                    out.append({"key": key, "error": {"code": 400, "message": "bad"}})
                 else:
-                    out.append({"response": self.answer(req["request"]), "metadata": {"key": key}})
-            meta["output"] = {"inlinedResponses": {"inlinedResponses": out}}
+                    out.append({"key": key, "response": self.answer(req["request"])})
+            result = name.replace("batches/", "files/out-")
+            self.files[result] = "\n".join(json.dumps(x, ensure_ascii=False) for x in out).encode()
+            meta["output"] = {"responsesFile": result}
         return {"name": name, "metadata": meta, "done": j["state"] != "BATCH_STATE_RUNNING"}
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -387,7 +403,8 @@ class GeminiServer:
             name = f"batches/job{len(self.jobs)}"
             model = path.split("/models/")[1].split(":")[0]
             self.jobs[name] = {"state": "BATCH_STATE_PENDING", "model": model,
-                               "requests": body["batch"]["inputConfig"]["requests"]["requests"]}
+                               "requests": [json.loads(x) for x in
+                                            self.files[body["batch"]["inputConfig"]["fileName"]].decode().split("\n") if x]}
             return httpx.Response(200, json=self._job(name))
         if "/batches/" in path:
             name = "batches/" + path.split("/batches/")[1].split(":")[0]
@@ -430,7 +447,7 @@ async def test_gemini_finish_reasons(db):
     assert "invalid JSON" in res["j"].error
 
 
-async def test_gemini_inline_batch_per_model_with_retry(db):
+async def test_gemini_batch_per_model_with_retry(db):
     srv = GeminiServer(fail_keys={"r1"}, drop_keys={"r2"})
     reqs = [_req("k0", model="gemini-3.1-pro-preview"), _req("k1", model="gemini-3.1-pro-preview"),
             _req("k2", model="gemini-3.1-pro-preview"), _req("t0", model="gemini-3.1-flash-lite", task="translate")]
@@ -446,7 +463,7 @@ async def test_gemini_inline_batch_per_model_with_retry(db):
     assert res["k0"].batch and res["t0"].batch and not res["k1"].batch and not res["k2"].batch
     assert sorted(j["model"] for j in srv.jobs.values()) == ["gemini-3.1-flash-lite", "gemini-3.1-pro-preview"]
     sent = srv.jobs["batches/job0"]["requests"][0]
-    assert sent["metadata"]["key"] == "r0" and sent["request"]["systemInstruction"]["parts"][0]["text"] == "SYS"
+    assert sent["key"] == "r0" and sent["request"]["systemInstruction"]["parts"][0]["text"] == "SYS"
     assert sent["request"]["generationConfig"]["responseMimeType"] == "application/json"
     rows = _rows(db)
     # k0, t0 and the failed k1 come back from the batch (the failure is logged too); k1, k2 then run in real time
@@ -477,7 +494,7 @@ class _FakeGeminiFiles:
 
         async def download(file):
             assert file == "files/out-1"
-            return ("\n".join(json.dumps(x) for x in outer.out_lines(outer)) + "\n").encode()
+            return ("\n".join(json.dumps(x, ensure_ascii=False) for x in outer.out_lines(outer)) + "\n").encode()
 
         async def create(model, src, config):
             outer.created.append((model, src, config))
@@ -497,12 +514,11 @@ class _FakeGeminiFiles:
                                    models=SimpleNamespace(generate_content=generate_content))
 
 
-async def test_gemini_file_batch_for_large_groups(db, monkeypatch):
-    monkeypatch.setattr(gb, "INLINE_MAX_BYTES", 0)
-
+async def test_gemini_batch_is_submitted_as_a_jsonl_file(db):
     def out_lines(fake):
         lines = [json.loads(l) for l in fake.uploaded[0].splitlines()]
-        return [{"key": lines[0]["key"], "response": _gresp(json.dumps(REVIEW_JSON))},
+        # a raw U+2028 inside a result line must not split it
+        return [{"key": lines[0]["key"], "response": _gresp(json.dumps(REVIEW_JSON)), "note": "a\u2028b"},
                 {"key": lines[1]["key"], "error": {"code": 13, "message": "internal"}}]
     fake = _FakeGeminiFiles(out_lines)
     res = await ClaudeRunner(provider="gemini", client=fake, use_batch=True, poll_seconds=0).run(
@@ -595,14 +611,26 @@ def test_apply_stages_reject_non_dict_and_skip_malformed_items(monkeypatch):
     assert notes == [{"id": "u1", "flags": [{"id": "u1", "span": "hello", "verified": True}]}, {"id": "u2", "flags": []}]
 
 
-def test_gemini_batch_capability_per_model():
+async def test_gemini_failed_job_reports_its_error():
+    b = gb.GeminiBackend(client=None)
+    b._cids["batches/x"] = ["r0"]
+    job = SimpleNamespace(name="batches/x", dest=None, error=SimpleNamespace(code=8, message="quota", details=None))
+    out = [x async for x in b.results(job, {"r0": _req("k0", model="gemini-4-hydrogen")})]
+    assert [(cid, r.error) for cid, r in out] == [("r0", "batch error: 8 quota")]
+
+
+def test_gemini_batch_capability_per_model(monkeypatch):
+    b = gb.GeminiBackend(client=None)
+    assert b.supports_batch_for("gemini-4-neon")
+    monkeypatch.setattr(gb, "BATCH_UNSUPPORTED_MODELS", {"gemini-4-neon"})
     b = gb.GeminiBackend(client=None)
     assert not b.supports_batch_for("gemini-4-neon") and not b.supports_batch_for("models/gemini-4-neon")
     assert b.supports_batch_for("gemini-3.1-flash-lite") and b.supports_batch_for("gemini-4-hydrogen")
     assert ob.OpenAIBackend(client=None).supports_batch_for("gpt-5.4-mini")
 
 
-async def test_mixed_models_batch_and_realtime_side_by_side(db):
+async def test_mixed_models_batch_and_realtime_side_by_side(db, monkeypatch):
+    monkeypatch.setattr(gb, "BATCH_UNSUPPORTED_MODELS", {"gemini-4-neon"})
     srv = GeminiServer()
     logs = []
 
@@ -625,7 +653,8 @@ async def test_mixed_models_batch_and_realtime_side_by_side(db):
     assert sorted(r.model for r in rows) == ["gemini-3.1-flash-lite (batch)"] * 2 + ["gemini-4-neon"] * 2
 
 
-async def test_only_unbatchable_models_skip_the_batch_api(db):
+async def test_only_unbatchable_models_skip_the_batch_api(db, monkeypatch):
+    monkeypatch.setattr(gb, "BATCH_UNSUPPORTED_MODELS", {"gemini-4-neon"})
     srv = GeminiServer()
     res = await ClaudeRunner(provider="gemini", client=srv.client(), use_batch=True, poll_seconds=0).run(
         [_req("d", model="gemini-4-neon")])

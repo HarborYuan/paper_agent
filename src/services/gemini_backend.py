@@ -9,10 +9,10 @@ time, the Gemini Batch API (50% off) for nightly runs.
 - Effort: Gemini 3+ gets thinking_level, Gemini 2.5 a thinking_budget.
 - Usage: prompt_token_count includes cached_content_token_count (billed at the cache price);
   thoughts_token_count is billed as output.
-- Batch: one job per model. Small groups go inline (metadata carries the custom id); groups whose
-  requests exceed INLINE_MAX_BYTES (the API caps inline batches at 20 MB) are uploaded as a JSONL file
-  of {"key", "request"} lines and read back from the result file. Models in BATCH_UNSUPPORTED_MODELS
-  are never batched (the runner sends them in real time).
+- Batch: one job per model, always submitted as an uploaded JSONL file of {"key", "request"} lines and
+  read back from the result file. Inline batches are not used: every item of one comes back
+  {"code": 3, "message": "Request contains an invalid argument."}, whatever the model, size or config,
+  while the same requests succeed as a file (live runs with flash-lite, hydrogen and neon, 2026-12).
 """
 import io
 import json
@@ -22,16 +22,11 @@ from src.config import settings
 from src.services.claude_runner import ChatBackend, ClaudeRequest, ClaudeResult, empty_usage, finish_text
 
 REQUEST_TIMEOUT_MS = 30 * 60 * 1000
-INLINE_MAX_BYTES = 10 * 1024 * 1024
 MAX_OUTPUT_TOKENS = 65_536
 BATCH_TERMINAL = ("JOB_STATE_SUCCEEDED", "JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED",
                   "JOB_STATE_PARTIALLY_SUCCEEDED")
-# Models whose Batch API jobs fail: every item of a gemini-4-neon batchGenerateContent job, even a
-# minimal 128-token plain-text request, comes back {"error": {"code": 3, "message": "Request contains an
-# invalid argument."}} (live run, 2026-12), while the same requests succeed via generateContent and
-# gemini-3.1-flash-lite / gemini-4-hydrogen succeed in batch. Requests for these run in real time
-# instead of waiting out a doomed batch.
-BATCH_UNSUPPORTED_MODELS = {"gemini-4-neon"}
+# Models the Batch API rejects; their requests run in real time instead of waiting out a doomed batch.
+BATCH_UNSUPPORTED_MODELS: set = set()
 REFUSAL_REASONS = ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY")
 
 # JSON Schema keywords Gemini's response_json_schema supports (others are dropped).
@@ -86,7 +81,7 @@ def thinking_config(model: str, effort: Optional[str]) -> Optional[Dict[str, Any
 
 
 def gemini_config(req: ClaudeRequest) -> Dict[str, Any]:
-    """GenerateContentConfig (as a dict) for real-time calls and inline batch requests."""
+    """GenerateContentConfig (as a dict) for real-time calls."""
     cfg: Dict[str, Any] = {"max_output_tokens": min(req.max_tokens, MAX_OUTPUT_TOKENS)}
     if req.system:
         cfg["system_instruction"] = req.system
@@ -202,18 +197,11 @@ class GeminiBackend(ChatBackend):
 
     async def submit(self, group: Dict[str, ClaudeRequest]) -> str:
         first = next(iter(group.values()))
-        rest = {cid: gemini_rest_request(r) for cid, r in group.items()}
-        size = sum(len(json.dumps(b, ensure_ascii=False).encode("utf-8")) for b in rest.values())
         name = f"paper-agent-{first.task}"[:128]
-        if size <= INLINE_MAX_BYTES:
-            src: Any = [{"contents": [{"role": "user", "parts": [{"text": r.user}]}], "config": gemini_config(r),
-                         "metadata": {"key": cid}} for cid, r in group.items()]
-        else:
-            lines = [json.dumps({"key": cid, "request": body}, ensure_ascii=False) for cid, body in rest.items()]
-            data = io.BytesIO(("\n".join(lines) + "\n").encode("utf-8"))
-            uploaded = await self.aio.files.upload(file=data, config={"mime_type": "jsonl", "display_name": name})
-            src = uploaded.name
-        job = await self.aio.batches.create(model=first.model, src=src, config={"display_name": name})
+        lines = [json.dumps({"key": cid, "request": gemini_rest_request(r)}, ensure_ascii=False) for cid, r in group.items()]
+        data = io.BytesIO(("\n".join(lines) + "\n").encode("utf-8"))
+        uploaded = await self.aio.files.upload(file=data, config={"mime_type": "jsonl", "display_name": name})
+        job = await self.aio.batches.create(model=first.model, src=uploaded.name, config={"display_name": name})
         self._cids[job.name] = list(group)
         return job.name
 
@@ -233,21 +221,18 @@ class GeminiBackend(ChatBackend):
 
     async def results(self, job: Any, by_cid: Dict[str, ClaudeRequest]):
         order = self._cids.get(_g(job, "name"), [])
-        dest = _g(job, "dest")
-        inlined = _g(dest, "inlined_responses")
-        file_name = _g(dest, "file_name")
-        if inlined:
-            for i, item in enumerate(inlined):
-                cid = (_g(item, "metadata") or {}).get("key") or (order[i] if i < len(order) else None)
-                req = by_cid.get(cid)
-                if req is not None:
-                    yield cid, self._result(req, _g(item, "response"), _g(item, "error"))
-        elif file_name:
-            data = await self.aio.files.download(file=file_name)
-            text = data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else str(data or "")
-            for i, raw in enumerate(x for x in text.splitlines() if x.strip()):
-                line = json.loads(raw)
-                cid = line.get("key") or (order[i] if i < len(order) else None)
-                req = by_cid.get(cid)
-                if req is not None:
-                    yield cid, self._result(req, line.get("response"), line.get("error"))
+        file_name = _g(_g(job, "dest"), "file_name")
+        if not file_name:
+            if _g(job, "error"):   # the whole job failed: every request carries the job's error
+                for cid in order:
+                    if cid in by_cid:
+                        yield cid, self._result(by_cid[cid], None, _g(job, "error"))
+            return
+        data = await self.aio.files.download(file=file_name)
+        text = data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else str(data or "")
+        for i, raw in enumerate(x for x in text.split("\n") if x.strip()):
+            line = json.loads(raw)
+            cid = line.get("key") or (order[i] if i < len(order) else None)
+            req = by_cid.get(cid)
+            if req is not None:
+                yield cid, self._result(req, line.get("response"), line.get("error"))
