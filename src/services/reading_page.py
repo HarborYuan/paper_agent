@@ -347,6 +347,8 @@ def render_picks(days: List[tuple], readings: Dict[str, dict], projects: Dict[st
                 chips.append(f"<span class='chip q'>{fl['q']} questionable</span>")
             if fl.get("b"):
                 chips.append(f"<span class='chip b'>{fl['b']} big claim</span>")
+            if isinstance(r.get("boost"), dict):   # kept by the important-author boost, whatever the verdict
+                chips.append("<span class='chip p'>important author</span>")
             chips += [f"<span class='chip p'>{e(n)}</span>" for n in projects.get(p.id, [])]
             tl = summary_tldr(p.summary_personalized, 400) if p.summary_personalized else fin.get("one_line_reason", "")
             cards.append(f"""<article class="pick"><span class="pill {v or ''}">{VL.get(v, '–')}</span>
@@ -361,6 +363,6 @@ def render_picks(days: List[tuple], readings: Dict[str, dict], projects: Dict[st
 <title>{e(title)}</title>{THEME_SYNC_JS}<style>{CSS}{PICKS_CSS}</style></head><body>
 <div class="top"><div class="in"><a href="{prefix or '/'}">← Digest</a><span class="crumb">{e(title)}</span><a href="{prefix}/projects">Projects</a></div></div>
 <main style="max-width:900px">
-<div class="hero"><h1>Daily Picks</h1><div class="kicker">Must Read and Worth Reading papers by publication date · open one for the bilingual reading page</div></div>
+<div class="hero"><h1>Daily Picks</h1><div class="kicker">Must Read and Worth Reading papers (and important-author picks) by publication date · open one for the bilingual reading page</div></div>
 {''.join(blocks)}{pager}
 </main></body></html>"""

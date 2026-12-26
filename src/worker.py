@@ -19,7 +19,8 @@ PAPER_SYNC_LIMIT = 2000
 async def score_papers(papers: List[Paper], log=None, deep_read_ids: Optional[List[str]] = None) -> Dict[str, int]:
     """
     Verdict pipeline over NEW papers (screen -> review -> deep read, each stage one Batch API job), then
-    deep reads left over from earlier runs (status SCORED), within the per-run cap and the Claude budget.
+    deep reads left over from earlier runs (status SCORED), within the monthly budget (and the per-run cap
+    when DEEP_READ_MAX_PER_RUN > 0; 0 = no cap).
     Ids of the papers whose deep read completed are appended to `deep_read_ids` as they finish.
     """
     from src.services import claude_budget, verdict_pipeline
@@ -33,8 +34,9 @@ async def score_papers(papers: List[Paper], log=None, deep_read_ids: Optional[Li
         await log(f"Verdict pipeline on {len(papers)} papers...")
         stats = await verdict_pipeline.run_pipeline(papers, runner, log=log, done_ids=deep_read_ids)
     if pending_deep:
-        cap = min(settings.DEEP_READ_MAX_PER_RUN - stats.get("deep_read", 0),
-                  claude_budget.affordable("deep", len(pending_deep)))
+        cap = claude_budget.affordable("deep", len(pending_deep))
+        if settings.DEEP_READ_MAX_PER_RUN > 0:   # optional per-run cap, shared with this run's new papers
+            cap = min(cap, max(0, settings.DEEP_READ_MAX_PER_RUN - stats.get("deep_read", 0)))
         chosen = verdict_pipeline.select_for_deep(pending_deep, cap)
         if chosen:
             await log(f"Deep-reading {len(chosen)} of {len(pending_deep)} paper(s) left from earlier runs...")
@@ -181,7 +183,7 @@ async def process_single_paper(paper_id: str, force_rescore: bool = False):
         await logger.log(f"Embedding of {paper_id} skipped: {e}")
     runner = ClaudeRunner(use_batch=False)
     if force_rescore or paper.status in ("NEW", "FILTERED"):
-        await verdict_pipeline.run_pipeline([paper], runner, log=logger.log)
+        await verdict_pipeline.run_pipeline([paper], runner, log=logger.log, rescreen=force_rescore)
     with Session(engine) as session:
         paper = session.get(Paper, paper_id)
     if paper and paper.status == "SCORED":  # reviewed as worth reading, deep read still missing

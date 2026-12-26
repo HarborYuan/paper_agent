@@ -123,3 +123,24 @@ def test_picks_card_keeps_last_author_and_never_nests_links(env):
     for tag in re.findall(r"<(/?)a[\s>]", card):
         depth += -1 if tag else 1
         assert depth in (0, 1)
+
+
+def test_picks_include_important_author_boost_after_verdicts(env):
+    client, s = env
+    boost = {"reason": "important_author", "from": 79, "to": 90}
+    rows = [("24.b01", 90, {"deep": {"verdict": "skim", "one_line_reason": "x"}, "boost": boost}),   # boosted
+            ("24.w01", 88, {"deep": {"verdict": "worth_reading"}}),
+            ("24.m01", 93, {"deep": {"verdict": "must_read"}}),
+            ("24.s01", 90, {"deep": {"verdict": "skim"}})]                                           # no boost: out
+    for pid, score, reason in rows:
+        s.add(Paper(id=pid, title=f"Paper {pid}", authors='["Ada Example"]', summary_generic="An abstract.",
+                    published_at=datetime(2026, 11, 24, 12), category_primary="cs.CV", all_categories="['cs.CV']",
+                    pdf_url="", score=score, score_reason=json.dumps(reason), status="SUMMARIZED",
+                    summary_personalized="## TL;DR\nShort teaser."))
+    s.commit()
+    html = client.get("/picks").text
+    order = [m for m in re.findall(r'href="/read/([^"]+)"', html)]
+    assert order == ["24.m01", "24.w01", "24.b01"]
+    boosted = html[html.index('href="/read/24.b01"'):]
+    assert "important author" in boosted[:boosted.index("</article>")]
+    assert "3 picks" in html

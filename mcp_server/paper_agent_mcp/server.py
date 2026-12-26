@@ -138,13 +138,18 @@ def recent_papers(
     status: Optional[str] = None,
     category: Optional[str] = None,
     limit: int = 100,
+    picks_only: bool = False,
 ) -> List[Dict[str, Any]]:
     """
-    Papers published within the last `days`, newest first, compact records. Default `min_score=85` gives the
-    papers that made the user's picks; pass `min_score=None` (null) for everything fetched. `status` is a
-    comma-separated list (NEW, SCORED, FILTERED, SUMMARIZED, PUSHED; PUSHED is legacy, same as SUMMARIZED).
+    Papers published within the last `days`, newest first, compact records. `min_score` filters on the current
+    score whatever the status: the default 85 gives the digest-level papers, i.e. the picks plus papers still
+    waiting for their deep read (status SCORED, score from the review; check `status`). `picks_only=True` gives
+    exactly the user's picks (as on /picks: deep-read Must Read / Worth Reading, or kept by the important-author
+    boost). Pass `min_score=None` (null) for everything fetched. `status` is a comma-separated list
+    (NEW, SCORED, FILTERED, SUMMARIZED, PUSHED; PUSHED is legacy, same as SUMMARIZED).
     """
-    return _get("/api/papers/recent", days=days, min_score=min_score, status=status, category=category, limit=limit, compact=True)
+    return _get("/api/papers/recent", days=days, min_score=min_score, status=status, category=category, limit=limit,
+                compact=True, picks_only=True if picks_only else None)
 
 
 @mcp.tool()
@@ -350,8 +355,8 @@ def get_last_run(scheduled_only: bool = False) -> Dict[str, Any]:
     scheduled one): `run` = {id, trigger, status (ok | failed | running | interrupted), started_at, finished_at
     (UTC), fetch_error (arXiv fetch failed; pending papers were still processed), error (the cycle crashed),
     counts {fetched, scored, reviewed, deep_read, key}, cost_usd}, and `key_papers` = the papers deep-read in
-    that run that came out Must Read / Worth Reading ({id, title, verdict, score, tldr, published_at}),
-    Must Read first. {"run": null, "key_papers": []} before the first recorded run.
+    that run that came out as picks ({id, title, verdict, score, tldr, published_at}; verdict is "Must Read",
+    "Worth Reading" or "Important author" for a paper kept by the important-author boost), in that order. {"run": null, "key_papers": []} before the first recorded run.
     """
     return _get("/api/pipeline/last-run", trigger="scheduled" if scheduled_only else None)
 

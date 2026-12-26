@@ -36,6 +36,42 @@ def _strip_version(arxiv_id: str) -> str:
     return re.sub(r'v\d+$', '', arxiv_id)
 
 
+# Older versions are links ("<strong><a href=...>[v1]</a></strong> Mon, ..."), the current one is not.
+_HISTORY_RE = re.compile(r'\[v(\d+)\](?:\s*</?[a-zA-Z][^>]*>)*\s*(\w{3}, \d{1,2} \w{3} \d{4} \d{2}:\d{2}:\d{2}) UTC')
+_DATELINE_RE = re.compile(r'<div class="dateline">\s*\[Submitted on\s+(\d{1,2} \w{3} \d{4})'
+                          r'(?:[^\]]*?last revised\s+(\d{1,2} \w{3} \d{4}))?')
+
+
+def _submission_dates(html: str):
+    """
+    (v1 date, latest version date) from an arXiv abs page, either None when absent. The submission
+    history ("[v1] Mon, 27 Jan 2025 18:59:55 UTC") is used first, ordered by version number; the
+    dateline ("[Submitted on 27 Jan 2025 (v1), last revised 3 Feb 2025 (this version, v3)]") is the
+    fallback. Same meaning as published / updated from the arXiv API.
+    """
+    versions = []
+    for num, stamp in _HISTORY_RE.findall(html):
+        try:
+            versions.append((int(num), datetime.strptime(stamp, "%a, %d %b %Y %H:%M:%S")))
+        except ValueError:
+            continue
+    if versions:
+        versions.sort(key=lambda v: v[0])
+        return versions[0][1], versions[-1][1]
+    m = _DATELINE_RE.search(html)
+    if not m:
+        return None, None
+    try:
+        first = datetime.strptime(m.group(1), "%d %b %Y")
+    except ValueError:
+        return None, None
+    try:
+        last = datetime.strptime(m.group(2), "%d %b %Y") if m.group(2) else first
+    except ValueError:
+        last = first
+    return first, last
+
+
 def query_api(params: Dict, *, require_entries: bool = True, retry_delays=None) -> feedparser.FeedParserDict:
     """
     GET the arXiv export API and parse the Atom feed, retrying transient failures.
@@ -215,43 +251,11 @@ class ArxivFetcher:
         authors_html = authors_div_match.group(1) if authors_div_match else ""
         authors = re.findall(r'<a href="[^"]+"[^>]*>(.*?)</a>', authors_html)
         
-        # 4. Date and Submission History
-        # Try to find the latest version timestamp in submission history
-        # Pattern: <strong>[v1]</strong> Thu, 28 Dec 2023 14:13:35 UTC (18,539 KB)
-        # We look for the last occurrence of such pattern or specific div
-        # Using findall to get all versions (usually sorted) and take the last one or logic to find max version
-        # Regex handles optional </strong> and whitespace
-        submission_dates = re.findall(r'\[(v\d+)\](?:</strong>)?\s*(\w{3}, \d{1,2} \w{3} \d{4} \d{2}:\d{2}:\d{2} UTC)', html)
-        
-        published = datetime.now()
-        
-        if submission_dates:
-            # submission_dates is list of tuples [('v1', 'Date...'), ('v2', 'Date...')]
-            # We want the latest version. Assuming textual order (usually v1..vN)?
-            # Or just take the last one found in the submission-history div?
-            # It's safer to rely on the version number to sort.
-            try:
-                # Sort by version number
-                latest = sorted(submission_dates, key=lambda x: int(x[0].replace('v', '')))[-1]
-                date_str = latest[1]
-                published = datetime.strptime(date_str, "%a, %d %b %Y %H:%M:%S %Z")
-            except Exception as e:
-                print(f"Error parsing submission history date: {e}")
-                # Fallback to dateline if parsing fails
-                date_match = re.search(r'<div class="dateline">\s*\[Submitted on\s+(.*?)\]', html, re.DOTALL)
-                if date_match:
-                    try:
-                        published = datetime.strptime(date_match.group(1), "%d %b %Y")
-                    except:
-                        pass
-        else:
-             # Fallback
-            date_match = re.search(r'<div class="dateline">\s*\[Submitted on\s+(.*?)\]', html, re.DOTALL)
-            if date_match:
-                try:
-                    published = datetime.strptime(date_match.group(1), "%d %b %Y")
-                except:
-                    pass
+        # 4. Dates, same meaning as _parse_entry (the arXiv API): published_at = v1 submission,
+        # updated_at = latest version.
+        published, updated = _submission_dates(html)
+        published = published or datetime.now()
+        updated = updated or published
 
         # 5. Categories (All)
         # <td class="tablecell subjects">
@@ -304,7 +308,7 @@ class ArxivFetcher:
             category_primary=primary_cat,
             all_categories=json.dumps(categories),
             pdf_url=pdf_url,
-            updated_at=datetime.now()
+            updated_at=updated,
         )
         
         return [paper]

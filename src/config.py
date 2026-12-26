@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     OPENAI_MONTHLY_BUDGET: int = 80
     GEMINI_MONTHLY_BUDGET: int = 80
     CLAUDE_BUDGET_RESET_DAY: int = 1       # day of month the billing cycle (and the included credits) resets
-    DEEP_READ_MAX_PER_RUN: int = 12        # nightly cap on deep reads (must_read first, then by score)
+    DEEP_READ_MAX_PER_RUN: int = 0         # optional cap on deep reads per run; 0 = unlimited (governed by monthly budget)
     PROJECT_SIM_THRESHOLD: float = 0.74    # cosine (voyage-4) for a new paper to be a project candidate
     # Hot lane: popular papers (Hugging Face Daily Papers) are added to the library and scored like any other
     HOT_ENABLED: bool = True

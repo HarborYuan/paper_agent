@@ -8,7 +8,7 @@ MCP server (stdio) that exposes a running [Paper Agent](..) instance to Claude C
 |---|---|
 | `search_papers(query?, seed_ids?, days?, min_score?, status?, category?, exclude_ids?, limit)` | Semantic search (embeddings; any language; seeds = search near given papers) with filters |
 | `search_titles(q, limit)` | Title substring search |
-| `recent_papers(days=7, min_score=85, status?, category?, limit)` | What came out lately (digest set by default) |
+| `recent_papers(days=7, min_score=85, status?, category?, limit, picks_only=False)` | What came out lately (score >= 85 by default, including papers still waiting for their deep read; `picks_only=True` = exactly the Picks set) |
 | `related_papers(paper_id, k)` | Nearest neighbours of a paper |
 | `get_paper(paper_id, include_text=false, max_text_chars)` | Full record: score + rationale (screen / review / deep read), TL;DR, optional PDF text |
 | `get_papers(paper_ids)` | Compact records for many ids |

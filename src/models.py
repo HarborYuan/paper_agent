@@ -191,5 +191,5 @@ class PipelineRun(SQLModel, table=True):
     reviewed: int = 0
     deep_read: int = 0
     key: int = 0                            # len(key_paper_ids)
-    key_paper_ids: Optional[str] = None     # JSON list: deep-read in this run, SUMMARIZED, Must Read / Worth Reading
+    key_paper_ids: Optional[str] = None     # JSON list: deep-read in this run and picks (paper_views.is_pick)
     cost_usd: Optional[float] = None

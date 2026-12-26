@@ -9,10 +9,9 @@ from typing import Any, Dict, Iterable, List, Optional
 from sqlmodel import Session, select
 
 from src.models import Paper, PipelineRun, utcnow
-from src.services.paper_views import summary_tldr
+from src.services.paper_views import is_pick, pick_label, pick_rank, summary_tldr
 
 TRIGGERS = ("scheduled", "manual")
-VERDICT_LABEL = {"must_read": "Must Read", "worth_reading": "Worth Reading"}
 TLDR_CHARS = 200
 
 
@@ -23,15 +22,6 @@ def _engine():
 
 def _iso(dt: Optional[datetime]) -> Optional[str]:
     return dt.replace(tzinfo=timezone.utc).isoformat(timespec="seconds") if dt else None
-
-
-def _deep_verdict(p: Paper) -> Optional[str]:
-    try:
-        r = json.loads(p.score_reason) if p.score_reason else {}
-    except (json.JSONDecodeError, TypeError):
-        return None
-    deep = r.get("deep") if isinstance(r, dict) else None
-    return deep.get("verdict") if isinstance(deep, dict) else None
 
 
 def start(trigger: str) -> int:
@@ -76,12 +66,13 @@ def mark_interrupted() -> int:
 
 
 def key_paper_ids(deep_read_ids: Iterable[str], session: Session) -> List[str]:
-    """Of the papers deep-read in this run, those that ended SUMMARIZED as Must Read or Worth Reading."""
+    """Of the papers deep-read in this run, those that ended as picks (paper_views.is_pick): Must Read or
+    Worth Reading, or kept by the important-author boost."""
     ids = list(dict.fromkeys(deep_read_ids))
     if not ids:
         return []
     papers = session.exec(select(Paper).where(Paper.id.in_(ids))).all()
-    ok = {p.id for p in papers if p.status == "SUMMARIZED" and _deep_verdict(p) in VERDICT_LABEL}
+    ok = {p.id for p in papers if is_pick(p)}
     return [i for i in ids if i in ok]
 
 
@@ -102,15 +93,9 @@ def last_run(session: Session, trigger: Optional[str] = None) -> Dict[str, Any]:
     }
     ids = json.loads(row.key_paper_ids) if row.key_paper_ids else []
     papers = session.exec(select(Paper).where(Paper.id.in_(ids))).all() if ids else []
-    key_papers = []
-    for p in papers:
-        label = VERDICT_LABEL.get(_deep_verdict(p))
-        if not label:
-            continue
-        key_papers.append({
-            "id": p.id, "title": p.title, "verdict": label, "score": int(p.score or 0),
-            "tldr": summary_tldr(p.summary_personalized, TLDR_CHARS),
-            "published_at": p.published_at.date().isoformat() if p.published_at else None,
-        })
-    key_papers.sort(key=lambda d: (d["verdict"] != "Must Read", -d["score"]))
+    key_papers = [{
+        "id": p.id, "title": p.title, "verdict": pick_label(p), "score": int(p.score or 0),
+        "tldr": summary_tldr(p.summary_personalized, TLDR_CHARS),
+        "published_at": p.published_at.date().isoformat() if p.published_at else None,
+    } for p in sorted((p for p in papers if is_pick(p)), key=pick_rank)]
     return {"run": run, "key_papers": key_papers}

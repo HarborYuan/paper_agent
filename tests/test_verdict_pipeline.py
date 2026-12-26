@@ -509,7 +509,8 @@ async def test_backfill_moves_past_a_failing_day(db, monkeypatch):
     from datetime import date
     calls = []
 
-    async def fake_run(papers, runner, log=None, deep_limit=0):
+    async def fake_run(papers, runner, log=None, deep_limit=0, rescreen=False):
+        assert rescreen is True   # old-pipeline papers are always screened afresh
         day = papers[0].published_at.day
         calls.append(day)
         if day == 20:
@@ -593,3 +594,267 @@ async def test_deep_read_gives_up_after_two_failures(db, monkeypatch):
     await verdict_pipeline.deep_read(papers, runner, final=True)
     with Session(db) as s:
         assert verdict_pipeline.deep_failures(s.get(Paper, "2611.00001")) == 0
+
+
+# ---------------------------------------------------------------------------- important authors / rescreen / priority
+REVIEW, DEEP, SCREEN = "reviewing new papers", "final, full-text read", "You screen new arXiv papers"
+
+
+def _with(**changes):
+    """_responder, with the JSON of the stage whose system prompt contains a key updated by its value."""
+    def responder(p):
+        sys_ = p["system"][0]["text"]
+        out = _responder(p)
+        for marker, upd in changes.items():
+            if marker in sys_:
+                d = json.loads(out)
+                d.update(upd)
+                return json.dumps(d)
+        return out
+    return responder
+
+
+def _important(db, name="Imra Vantel"):
+    from src.models import Author
+    with Session(db) as s:
+        s.add(Author(name=name, is_important=True))
+        s.commit()
+
+
+async def _units(pid, pdf_url=None):
+    return [dict(u) for u in UNITS]
+
+
+def _screen_calls(client):
+    return [c[1]["messages"][0]["content"] for c in client.calls if SCREEN in c[1]["system"][0]["text"]]
+
+
+def test_apply_review_keeps_important_authors_scored(db):
+    with Session(db) as s:
+        s.add(_paper("2611.00032"))
+        s.add(_paper("2611.00033"))
+        s.commit()
+        a, b = s.get(Paper, "2611.00032"), s.get(Paper, "2611.00033")
+    d = {"relevance": 2, "novelty": 2, "evidence": 2, "reusability": 2, "verdict": "skip", "one_line_reason": "off"}
+    verdict_pipeline._apply_review(a, dict(d), None, "m", {}, important=True)
+    verdict_pipeline._apply_review(b, dict(d), None, "m", {})
+    with Session(db) as s:
+        assert s.get(Paper, "2611.00032").status == "SCORED"
+        assert s.get(Paper, "2611.00033").status == "FILTERED"
+
+
+async def test_important_author_skim_waits_in_scored_until_deep_read(db, monkeypatch):
+    from src.services import claude_budget
+    from src.services.paper_views import is_pick
+    monkeypatch.setattr(verdict_pipeline.settings, "SCREEN_MIN_RELEVANCE", 4)
+    monkeypatch.setattr(reading_service, "fetch_units", _units)
+    _important(db)
+    with Session(db) as s:
+        s.add(_paper("2611.00031", title="Other paper", authors=("Imra Vantel", "Bo Quell")))
+        s.commit()
+        papers = s.exec(select(Paper)).all()
+    responder = _with(**{REVIEW: {"verdict": "skim", "one_line_reason": "adjacent"},
+                         DEEP: {"verdict": "skim", "one_line_reason": "deep says skim"}})
+    runner = ClaudeRunner(client=FakeClient(responder), use_batch=False)
+    real = claude_budget.affordable
+    monkeypatch.setattr(claude_budget, "affordable", lambda kind, n: 0 if kind == "deep" else real(kind, n))
+    stats = await verdict_pipeline.run_pipeline(papers, runner)
+    assert stats["reviewed"] == 1 and stats["deep_read"] == 0 and stats["deferred"] == 1
+    with Session(db) as s:
+        assert s.get(Paper, "2611.00031").status == "SCORED"   # not FILTERED: later runs and the backlog see it
+    bl = verdict_pipeline.backlog()
+    assert [(x["id"], x["verdict"]) for x in bl["deep_waiting"]] == [("2611.00031", "skim")]
+
+    # the next run has budget again: the leftover deep read picks it up and the boost keeps it
+    monkeypatch.setattr(claude_budget, "affordable", real)
+    with Session(db) as s:
+        waiting = s.exec(select(Paper).where(Paper.status == "SCORED")).all()
+    picked = verdict_pipeline.select_for_deep(waiting, verdict_pipeline.deep_cap(len(waiting), 0))
+    assert [x.id for x in picked] == ["2611.00031"]
+    await verdict_pipeline.deep_read(picked, runner, final=True)
+    with Session(db) as s:
+        p = s.get(Paper, "2611.00031")
+    reason = json.loads(p.score_reason)
+    assert p.status == "SUMMARIZED" and p.score == 90 and reason["boost"]["reason"] == "important_author"
+    assert reason["deep"]["verdict"] == "skim" and is_pick(p)
+
+
+async def test_new_paper_with_stage1_is_not_screened_again(db, monkeypatch):
+    monkeypatch.setattr(verdict_pipeline.settings, "SCREEN_MIN_RELEVANCE", 4)
+    monkeypatch.setattr(reading_service, "fetch_units", _units)
+    stage1 = {"pipeline": "verdict", "stage1": {"model": "m", "score": 100, "relevance": 5, "one_line_reason": "kept"}}
+    with Session(db) as s:
+        p = _paper("2611.00041", title="Other paper")   # a fresh screen would give it relevance 2
+        p.score_reason, p.score_stage1, p.score = json.dumps(stage1), 100, 100
+        s.add(p)
+        s.add(_paper("2611.00042", title="Core paper"))
+        s.commit()
+        papers = [s.get(Paper, "2611.00041"), s.get(Paper, "2611.00042")]
+    assert verdict_pipeline.stage1_of(papers[0])["relevance"] == 5 and verdict_pipeline.stage1_of(papers[1]) is None
+    client = FakeClient(_responder)
+    stats = await verdict_pipeline.run_pipeline(papers, ClaudeRunner(client=client, use_batch=False))
+    screened = _screen_calls(client)
+    assert len(screened) == 1 and "Core paper" in screened[0]          # only the unscreened paper
+    assert stats["screened"] == 1 and stats["reviewed"] == 2 and stats["deep_read"] == 2
+    with Session(db) as s:
+        kept = s.get(Paper, "2611.00041")
+    reason = json.loads(kept.score_reason)
+    assert kept.status == "SUMMARIZED" and reason["stage1"]["one_line_reason"] == "kept" and "deep" in reason
+
+
+async def test_rescreen_true_screens_again(db, monkeypatch):
+    monkeypatch.setattr(verdict_pipeline.settings, "SCREEN_MIN_RELEVANCE", 4)
+    stage1 = {"pipeline": "verdict", "stage1": {"model": "m", "score": 100, "relevance": 5, "one_line_reason": "old"}}
+    with Session(db) as s:
+        p = _paper("2611.00043", title="Other paper")
+        p.score_reason = json.dumps(stage1)
+        s.add(p)
+        s.commit()
+        papers = s.exec(select(Paper)).all()
+    client = FakeClient(_responder)
+    stats = await verdict_pipeline.run_pipeline(papers, ClaudeRunner(client=client, use_batch=False), rescreen=True)
+    assert len(_screen_calls(client)) == 1 and stats["screened"] == 1 and stats["reviewed"] == 0
+    with Session(db) as s:
+        assert s.get(Paper, "2611.00043").status == "FILTERED"   # relevance 2 this time
+
+
+def test_stage1_with_error_or_old_pipeline_needs_a_screen():
+    for reason in ({"pipeline": "verdict", "stage1": {"error": "failed", "relevance": 5}},
+                   {"pipeline": "verdict", "stage1": {"score": 80}},
+                   {"stage1": {"relevance": 5}},                     # not the verdict pipeline
+                   {"pipeline": "verdict", "stage1": "garbage"}):
+        p = _paper("2611.00044")
+        p.score_reason = json.dumps(reason)
+        assert verdict_pipeline.stage1_of(p) is None
+
+
+async def test_carried_stage1_drops_gone_projects_and_can_fall_through(db, monkeypatch):
+    from src.services import project_service
+    monkeypatch.setattr(verdict_pipeline.settings, "SCREEN_MIN_RELEVANCE", 4)
+    with Session(db) as s:
+        s.add(_paper("2611.00045", title="Seed paper"))
+        s.commit()
+    project_service.create("MaskTok", "Discrete mask tokenizer for MLLMs", ["mask token"], ["2611.00045"])
+
+    async def no_emb(ids, projects):
+        return {}
+    monkeypatch.setattr(project_service, "embedding_candidates", no_emb)
+    with Session(db) as s:
+        for pid, matched in (("2611.00046", ["MaskTok", "Gone"]), ("2611.00047", ["Gone"])):
+            p = _paper(pid, title="Proj paper")
+            p.score_reason = json.dumps({"pipeline": "verdict", "stage1": {"relevance": 2, "matched_projects": matched}})
+            s.add(p)
+        s.commit()
+        papers = [s.get(Paper, "2611.00046"), s.get(Paper, "2611.00047")]
+    seen = []
+
+    def responder(p):
+        sys_, user = p["system"][0]["text"], p["messages"][0]["content"]
+        if REVIEW in sys_:
+            seen.append(user)
+            return json.dumps({"strengths": [], "weaknesses": [], "risk_flags": [], "relevance": 2, "novelty": 3,
+                               "evidence": 3, "reusability": 3, "verdict": "skim", "one_line_reason": "adjacent",
+                               "affiliations": [], "main_company": None, "main_university": None,
+                               "main_affiliation": None, "project_matches": []})
+        raise AssertionError("only reviews expected")
+    client = FakeClient(responder)
+    stats = await verdict_pipeline.run_pipeline(papers, ClaudeRunner(client=client, use_batch=False))
+    assert _screen_calls(client) == [] and stats["screened"] == 0
+    assert stats["reviewed"] == 1 and stats["project_candidates"] == 1
+    assert len(seen) == 1 and "CANDIDATE PROJECTS: MaskTok" in seen[0] and "Gone" not in seen[0]
+    with Session(db) as s:
+        # its only project is gone and relevance 2 is under the gate: filtered, as a fresh screen would
+        assert s.get(Paper, "2611.00047").status == "FILTERED"
+        assert s.get(Paper, "2611.00046").status == "FILTERED"   # reviewed as skim
+
+
+async def test_screen_budget_cut_keeps_priority_order(db, monkeypatch):
+    from src.services import claude_budget, project_service
+    _important(db)
+    with Session(db) as s:
+        s.add(_paper("2611.00050", title="Seed paper"))
+        s.commit()
+    project_service.create("MaskTok", "Discrete mask tokenizer", ["mask token"], ["2611.00050"])
+    rows = [("2611.00051", datetime(2026, 11, 1), ("Imra Vantel",)),   # important author, oldest
+            ("2611.00052", datetime(2026, 11, 25), ("Bo Quell",)),     # newest, no other signal
+            ("2611.00053", datetime(2026, 11, 10), ("Bo Quell",)),     # project candidate, cosine 0.80
+            ("2611.00054", datetime(2026, 11, 10), ("Bo Quell",)),     # project candidate, cosine 0.90
+            ("2611.00056", datetime(2026, 11, 20), ("Bo Quell",))]     # older than 00052: cut
+    with Session(db) as s:
+        for pid, day, authors in rows:
+            p = _paper(pid, authors=authors)
+            p.published_at = day
+            s.add(p)
+        s.commit()
+        papers = [s.get(Paper, pid) for pid, _, _ in rows]
+
+    async def emb(ids, projects):
+        return {"2611.00053": [("MaskTok", 0.80)], "2611.00054": [("MaskTok", 0.90)]}
+    monkeypatch.setattr(project_service, "embedding_candidates", emb)
+    seen, kept = [], set()
+
+    async def fake_screen(ps, runner, log=None, batch=None, keep=(), projects=None):
+        seen.extend(p.id for p in ps)
+        kept.update(keep)
+        return {}
+    monkeypatch.setattr(verdict_pipeline, "screen", fake_screen)
+    real = claude_budget.affordable
+    monkeypatch.setattr(claude_budget, "affordable", lambda kind, n: min(n, 4) if kind == "screen" else real(kind, n))
+    stats = await verdict_pipeline.run_pipeline(list(reversed(papers)),
+                                                ClaudeRunner(client=FakeClient(_responder), use_batch=False))
+    assert seen == ["2611.00051", "2611.00054", "2611.00053", "2611.00052"] and stats["deferred"] == 1
+    assert kept == {"2611.00051", "2611.00053", "2611.00054"}
+
+
+def test_priority_order_tie_breaks():
+    P = lambda pid, day: SimpleNamespace(id=pid, published_at=day)
+    ps = [P("x1", datetime(2026, 11, 20)), P("x2", None), P("x3", datetime(2026, 11, 20)), P("x4", datetime(2026, 11, 1)),
+          P("x5", datetime(2026, 11, 1)), P("x6", datetime(2026, 11, 22)), P("x7", datetime(2026, 11, 20))]
+    important, cand = {"x4"}, {"x5": {"A": None, "B": 0.8}, "x1": {"A": 0.9}}
+    want = ["x4", "x1", "x5", "x6", "x7", "x3", "x2"]
+    assert [p.id for p in verdict_pipeline._by_priority(ps, important, cand)] == want
+    assert [p.id for p in verdict_pipeline._by_priority(list(reversed(ps)), important, cand)] == want
+    rel = {"x2": 5}   # review order: relevance first, then the same priorities
+    got = verdict_pipeline._by_priority(ps, important, cand, first=lambda p: -rel.get(p.id, 0))
+    assert [p.id for p in got] == ["x2"] + [x for x in want if x != "x2"]
+
+
+def test_deep_cap_zero_means_budget_only(monkeypatch):
+    from src.config import Settings
+    from src.services import claude_budget
+    assert Settings.model_fields["DEEP_READ_MAX_PER_RUN"].default == 0
+    monkeypatch.setattr(claude_budget, "affordable", lambda kind, n: min(n, 30))
+    assert [verdict_pipeline.deep_cap(50, x) for x in (0, None, -1, 12)] == [30, 30, 30, 12]
+    assert verdict_pipeline.deep_cap(5, 12) == 5
+    monkeypatch.setattr(claude_budget, "affordable", lambda kind, n: 0)
+    assert verdict_pipeline.deep_cap(50, 0) == 0          # budget gone: nothing, never "unlimited"
+    papers = [_paper("2611.00060"), _paper("2611.00061")]
+    assert verdict_pipeline.select_for_deep(papers) == sorted(papers, key=lambda p: p.id, reverse=True)
+    assert verdict_pipeline.select_for_deep(papers, 0) == []
+
+
+async def test_run_pipeline_reads_more_than_twelve_without_cap(db, monkeypatch):
+    monkeypatch.setattr(verdict_pipeline.settings, "SCREEN_MIN_RELEVANCE", 4)
+    monkeypatch.setattr(verdict_pipeline.settings, "DEEP_READ_MAX_PER_RUN", 0)
+    chosen = []
+
+    async def fake_deep(ps, runner, log=None, batch=None, final=True):
+        chosen.extend(p.id for p in ps)
+        return {p.id: {} for p in ps}
+    monkeypatch.setattr(verdict_pipeline, "deep_read", fake_deep)
+    with Session(db) as s:
+        for i in range(14):
+            s.add(_paper(f"2611.{i + 100:05d}", title="Core paper"))
+        s.commit()
+        papers = s.exec(select(Paper)).all()
+    stats = await verdict_pipeline.run_pipeline(papers, ClaudeRunner(client=FakeClient(_responder), use_batch=False))
+    assert len(chosen) == 14 and stats["deep_read"] == 14 and stats["deferred"] == 0
+    chosen.clear()
+    with Session(db) as s:   # a positive cap still applies
+        for i in range(3):
+            s.add(_paper(f"2611.{i + 200:05d}", title="Core paper"))
+        s.commit()
+        papers = s.exec(select(Paper).where(Paper.status == "NEW")).all()
+    stats = await verdict_pipeline.run_pipeline(papers, ClaudeRunner(client=FakeClient(_responder), use_batch=False),
+                                                deep_limit=2)
+    assert len(chosen) == 2 and stats["deferred"] == 1

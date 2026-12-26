@@ -79,23 +79,27 @@ def _runs(eng):
 
 
 async def test_ok_run_records_counts_and_key_papers(engine, monkeypatch):
-    for pid in ("2612.00001", "2612.00002", "2612.00003", "2612.00004"):
+    for pid in ("2612.00001", "2612.00002", "2612.00003", "2612.00004", "2612.00005"):
         _add(engine, pid)
     _add(engine, "2612.00009", "SUMMARIZED", "must_read", 97)   # key paper of an earlier run: not this one's
 
-    outcome = {  # deep-read in this run: (status, verdict, score)
-        "2612.00001": ("SUMMARIZED", "worth_reading", 88),
-        "2612.00002": ("SUMMARIZED", "must_read", 94),
-        "2612.00003": ("SUMMARIZED", "skim", 90),          # important-author boost: SUMMARIZED but not key
-        "2612.00004": ("FILTERED", "skim", 70),
+    boost = {"reason": "important_author", "from": 79, "to": 90}
+    outcome = {  # deep-read in this run: (status, verdict, score, boost)
+        "2612.00001": ("SUMMARIZED", "worth_reading", 88, None),
+        "2612.00002": ("SUMMARIZED", "must_read", 94, None),
+        "2612.00003": ("SUMMARIZED", "skim", 90, None),     # skim at 90 without a boost record: not key
+        "2612.00004": ("FILTERED", "skim", 70, None),
+        "2612.00005": ("SUMMARIZED", "skim", 90, boost),    # important-author boost: a pick, so key
     }
 
     async def _score(papers, log=None, deep_read_ids=None):
-        for pid, (status, verdict, score) in outcome.items():
-            _set(engine, pid, status=status, score=score,
-                 score_reason=json.dumps({"pipeline": "verdict", "deep": {"verdict": verdict, "score": score}}))
+        for pid, (status, verdict, score, b) in outcome.items():
+            reason = {"pipeline": "verdict", "deep": {"verdict": verdict, "score": score}}
+            if b:
+                reason["boost"] = b
+            _set(engine, pid, status=status, score=score, score_reason=json.dumps(reason))
             deep_read_ids.append(pid)
-        return {"screened": 4, "reviewed": 4, "deep_read": 4}
+        return {"screened": 5, "reviewed": 5, "deep_read": 5}
     monkeypatch.setattr(worker, "score_papers", _score)
     monkeypatch.setattr(worker, "cost_since", lambda since: 1.25)
 
@@ -103,8 +107,8 @@ async def test_ok_run_records_counts_and_key_papers(engine, monkeypatch):
     [run] = _runs(engine)
     assert (run.trigger, run.status, run.error, run.fetch_error) == ("manual", "ok", None, None)
     assert run.finished_at is not None and run.finished_at >= run.started_at
-    assert (run.fetched, run.scored, run.reviewed, run.deep_read, run.key) == (0, 4, 4, 4, 2)
-    assert json.loads(run.key_paper_ids) == ["2612.00001", "2612.00002"]
+    assert (run.fetched, run.scored, run.reviewed, run.deep_read, run.key) == (0, 5, 5, 5, 3)
+    assert json.loads(run.key_paper_ids) == ["2612.00001", "2612.00002", "2612.00005"]
     assert run.cost_usd == 1.25
     assert not verdict_pipeline.RUN_LOCK.locked()
 
@@ -182,6 +186,64 @@ async def test_score_papers_collects_deep_reads_from_both_paths(engine, monkeypa
         new = s.exec(select(Paper).where(Paper.status == "NEW")).all()
     stats = await worker.score_papers(new, log=_log, deep_read_ids=ids)
     assert ids == ["2612.00001", "2612.00002"] and stats["deep_read"] == 2
+
+
+async def test_score_papers_deep_read_cap(engine, monkeypatch):
+    for i in range(15):
+        _add(engine, f"2612.{i:05d}", "SCORED")   # deep reads left from earlier runs
+    seen = []
+
+    async def _deep(papers, runner, log=None, batch=None, final=True):
+        seen.append(len(papers))
+        return {p.id: {} for p in papers}
+
+    async def _log(msg):
+        pass
+    new_reads = {"n": 0}
+
+    async def _pipeline(papers, runner, log=None, done_ids=None, **kw):
+        return {"screened": 1, "reviewed": 1, "deep_read": new_reads["n"]}
+    monkeypatch.setattr(verdict_pipeline, "deep_read", _deep)
+    monkeypatch.setattr(verdict_pipeline, "run_pipeline", _pipeline)
+    budget = {"n": 1000}
+    monkeypatch.setattr(verdict_pipeline.claude_budget, "affordable", lambda stage, n: min(n, budget["n"]))
+
+    async def run(max_per_run, done_by_pipeline=0, papers=()):
+        monkeypatch.setattr(worker.settings, "DEEP_READ_MAX_PER_RUN", max_per_run)
+        new_reads["n"] = done_by_pipeline
+        seen.clear()
+        return await worker.score_papers(list(papers), log=_log, deep_read_ids=[])
+
+    stats = await run(0)                       # 0 = no cap: the whole backlog (more than the old 12)
+    assert seen == [15] and stats["deep_read"] == 15
+    budget["n"] = 3
+    await run(0)                               # ... but the budget still decides
+    assert seen == [3]
+    budget["n"] = 1000
+    await run(4)                               # a positive cap still applies
+    assert seen == [4]
+    one = [Paper(id="2612.09999", title="t", authors="[]", summary_generic="", published_at=datetime(2026, 12, 16),
+                 category_primary="cs.CV", all_categories="[]", pdf_url="")]
+    await run(4, done_by_pipeline=3, papers=one)   # shared with the new papers' deep reads
+    assert seen == [1]
+    await run(4, done_by_pipeline=6, papers=one)   # cap already used up: nothing, never a negative slice
+    assert seen == []
+    stats = await run(0, done_by_pipeline=6, papers=one)
+    assert seen == [15] and stats["deep_read"] == 21
+
+
+def test_last_run_labels_important_author_picks(client, session):
+    _paper(session, "2612.00001", "worth_reading", 88)
+    session.add(Paper(id="2612.00002", title="Paper 2612.00002", authors='["A. Author"]', summary_generic="abstract",
+                      published_at=datetime(2026, 12, 15, 17, 0), category_primary="cs.CV", all_categories='["cs.CV"]',
+                      pdf_url="", status="SUMMARIZED", score=90,
+                      score_reason=json.dumps({"deep": {"verdict": "skim"},
+                                               "boost": {"reason": "important_author", "from": 75, "to": 90}})))
+    session.commit()
+    _row(session, trigger="scheduled", status="ok", key=2, key_paper_ids=json.dumps(["2612.00002", "2612.00001"]))
+    d = client.get("/api/pipeline/last-run").json()
+    assert [(k["id"], k["verdict"], k["score"]) for k in d["key_papers"]] == [
+        ("2612.00001", "Worth Reading", 88), ("2612.00002", "Important author", 90)]
 
 
 # ---------------------------------------------------------------------------- endpoint

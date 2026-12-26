@@ -295,10 +295,13 @@ async def _guarded(log, stage: str, p: Paper, fn, *args) -> bool:
 
 
 async def review(papers: List[Paper], runner: ClaudeRunner, log=None, batch=None, projects: Optional[list] = None,
-                 candidates: Optional[Dict[str, Dict[str, Optional[float]]]] = None) -> Dict[str, dict]:
-    """candidates: {paper_id: {project_name: cosine or None}}; confirmed matches join the project."""
+                 candidates: Optional[Dict[str, Dict[str, Optional[float]]]] = None,
+                 important: Optional[set] = None) -> Dict[str, dict]:
+    """candidates: {paper_id: {project_name: cosine or None}}; confirmed matches join the project.
+    important: ids with an important author (looked up when None); they stay SCORED whatever the verdict."""
     model = get_llm_config().stage2_model
     candidates = candidates or {}
+    important = _important_ids(papers) if important is None else set(important)
     sem = asyncio.Semaphore(FULLTEXT_CONCURRENCY)
 
     async def text_of(p):
@@ -312,12 +315,16 @@ async def review(papers: List[Paper], runner: ClaudeRunner, log=None, batch=None
         r = res.get(f"review:{p.id}")
         if r is None or not r.ok:
             continue
-        if await _guarded(log, "review", p, _apply_review, p, r.data, t, model, candidates.get(p.id, {})):
+        if await _guarded(log, "review", p, _apply_review, p, r.data, t, model, candidates.get(p.id, {}),
+                          p.id in important):
             out[p.id] = r.data
     return out
 
 
-def _apply_review(p: Paper, d: dict, text: Optional[str], model: str, cand: dict) -> None:
+def _apply_review(p: Paper, d: dict, text: Optional[str], model: str, cand: dict, important: bool = False) -> None:
+    """Must Read / Worth Reading -> SCORED (waits for the deep read), else FILTERED. A paper by an important
+    author always goes to SCORED: its deep read is owed whatever the review says (and _apply_deep lifts it
+    to >= 90), so if this run cannot read it (cap, budget, a failure) a later run or the backlog still does."""
     _need_object(d)
     if "project_matches" in d:
         d["project_matches"] = _dicts(d["project_matches"])
@@ -325,7 +332,7 @@ def _apply_review(p: Paper, d: dict, text: Optional[str], model: str, cand: dict
     reason = _reason(p)
     reason["stage2"] = {"model": model, "had_full_text": bool(text), "score": score, **d}
     fields = dict(score=score, score_model=model, score_reason=json.dumps(reason, ensure_ascii=False),
-                  status="SCORED" if d["verdict"] in PUSH_VERDICTS else "FILTERED")
+                  status="SCORED" if d["verdict"] in PUSH_VERDICTS or important else "FILTERED")
     if d.get("affiliations"):
         fields.update(affiliations=sanitize_text(json.dumps(d["affiliations"], ensure_ascii=False)),
                       main_company=sanitize_text(d.get("main_company")),
@@ -507,24 +514,80 @@ async def _say(log, msg):
         print(msg)
 
 
-def select_for_deep(papers: List[Paper], limit: int) -> List[Paper]:
-    """Most valuable first: must_read before worth_reading, then by score. Skips papers whose deep
-    read already failed DEEP_MAX_FAILURES times."""
+def select_for_deep(papers: List[Paper], limit: Optional[int] = None) -> List[Paper]:
+    """Most valuable first: must_read before worth_reading, then by score (id as the tie-break). Skips
+    papers whose deep read already failed DEEP_MAX_FAILURES times. `limit` None = all of them; an int
+    (e.g. what the budget affords, possibly 0) is a hard count."""
     rank = {"must_read": 0, "worth_reading": 1}
 
     def key(p):
         v = (provisional_review(p) or {}).get("verdict")
         return (rank.get(v, 2), -(p.score or 0))
     papers = [p for p in papers if deep_failures(p) < DEEP_MAX_FAILURES]   # failed twice: on-demand only
-    return sorted(papers, key=key)[:max(0, limit)]
+    ranked = sorted(sorted(papers, key=lambda p: p.id, reverse=True), key=key)
+    return ranked if limit is None else ranked[:max(0, limit)]
+
+
+def deep_cap(n: int, limit: Optional[int] = None) -> int:
+    """
+    How many of n waiting deep reads to run now: what the budget affords, further capped by `limit`
+    when it is a positive number. `limit` None / <= 0 means no per-run cap (DEEP_READ_MAX_PER_RUN=0,
+    the default: the monthly budget alone governs).
+    """
+    afford = claude_budget.affordable("deep", n)
+    return afford if limit is None or limit <= 0 else min(limit, afford)
+
+
+def stage1_of(p: Paper) -> Optional[dict]:
+    """
+    The screen result a NEW paper already has (its review was deferred or failed), or None when it
+    needs screening: a verdict-pipeline stage1 dict without an error and with a relevance tier.
+    """
+    r = _reason(p)
+    s1 = r.get("stage1")
+    if r.get("pipeline") != "verdict" or not isinstance(s1, dict) or s1.get("error"):
+        return None
+    try:
+        rel = int(s1["relevance"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {**s1, "relevance": rel}
+
+
+def _max_sim(hits) -> float:
+    """Best cosine of [(project, cosine)] or {project: cosine or None}; 0 without one."""
+    pairs = hits.items() if isinstance(hits, dict) else (hits or ())
+    return max((float(s) for _, s in pairs if s is not None), default=0.0)
+
+
+_EPOCH = datetime(1970, 1, 1)
+
+
+def _by_priority(papers: List[Paper], important: set, emb: Dict[str, Any], first=None) -> List[Paper]:
+    """
+    Deterministic order for the budget cut: (`first(p)` when given, e.g. -relevance), important authors,
+    project candidates (closest embedding first), newest publication (undated last), then id descending.
+    `emb`: {paper_id: [(project, cosine)]} or {paper_id: {project: cosine or None}}.
+    """
+    def key(p):
+        ts = (p.published_at.replace(tzinfo=None) - _EPOCH).total_seconds() if p.published_at else 0.0
+        return ((first(p),) if first else ()) + (
+            p.id not in important, p.id not in emb, -_max_sim(emb.get(p.id)), p.published_at is None, -ts)
+    return sorted(sorted(papers, key=lambda p: p.id, reverse=True), key=key)
 
 
 async def run_pipeline(papers: List[Paper], runner: Optional[ClaudeRunner] = None, log=None,
                        batch: Optional[bool] = None, deep_limit: Optional[int] = None,
-                       done_ids: Optional[List[str]] = None) -> Dict[str, int]:
+                       done_ids: Optional[List[str]] = None, rescreen: bool = False) -> Dict[str, int]:
     """
     Screen -> review -> deep read for NEW papers (user-scored papers are skipped). Every stage is
     sized against the Claude budget first; whatever does not fit stays NEW / SCORED for the next run.
+    When the budget cuts a stage, important authors and project candidates go first, then the newest.
+
+    A NEW paper that already passed the screen (its review was deferred or failed) is not screened
+    again: its stored stage1 goes straight to the review gate. `rescreen=True` screens every paper
+    afresh (explicit re-scores: re-score-date, force_rescore, backfill of old-pipeline papers).
+    `deep_limit` caps the deep reads of this call (default DEEP_READ_MAX_PER_RUN; <= 0 = budget only).
     Ids whose deep read completed are appended to `done_ids` (the nightly run record's key papers).
     """
     runner = runner or ClaudeRunner()
@@ -532,41 +595,59 @@ async def run_pipeline(papers: List[Paper], runner: Optional[ClaudeRunner] = Non
     stats = {"screened": 0, "reviewed": 0, "deep_read": 0, "deferred": 0, "project_candidates": 0}
     if not papers:
         return stats
-    n = claude_budget.affordable("screen", len(papers))
-    if n < len(papers):
-        await _say(log, f"Budget: screening {n} of {len(papers)} papers ({claude_budget.status()})")
-        stats["deferred"] += len(papers) - n
-        papers = papers[:n]
-    if not papers:
-        return stats
-    important = _important_ids(papers)
     projects = project_service.active_projects()
+    active = {x.name for x in projects}
+    carried: Dict[str, dict] = {}
+    if not rescreen:
+        for p in papers:
+            s1 = stage1_of(p) if p.status == "NEW" else None
+            if s1 is not None:
+                s1["matched_projects"] = [n for n in _strs(s1.get("matched_projects")) if n in active]
+                carried[p.id] = s1
+    fresh = [p for p in papers if p.id not in carried]
+    important = _important_ids(papers)
     emb = await project_service.embedding_candidates([p.id for p in papers], projects) if projects else {}
-    s = await screen(papers, runner, log, batch, keep=important | set(emb), projects=projects)
+    fresh = _by_priority(fresh, important, emb)
+    n = claude_budget.affordable("screen", len(fresh))
+    if n < len(fresh):
+        await _say(log, f"Budget: screening {n} of {len(fresh)} papers ({claude_budget.status()})")
+        stats["deferred"] += len(fresh) - n
+        fresh = fresh[:n]
+    if carried:
+        await _say(log, f"Screen: {len(carried)} paper(s) already screened (review pending), not screened again")
+    pool = fresh + [p for p in papers if p.id in carried]
+    if not pool:
+        return stats
+    in_pool = {p.id for p in pool}
+    emb = {pid: hits for pid, hits in emb.items() if pid in in_pool}
+    s = await screen(fresh, runner, log, batch, keep=important | set(emb), projects=projects) if fresh else {}
     stats["screened"] = len(s)
+    s1 = {**carried, **s}
     # project candidates from both routes: {paper_id: {project: cosine or None}}
     cand: Dict[str, Dict[str, Optional[float]]] = {}
     for pid, hits in emb.items():
         cand.setdefault(pid, {}).update({name: sim for name, sim in hits})
-    for pid, d in s.items():
+    for pid, d in s1.items():
         for name in _strs(d.get("matched_projects")):
             cand.setdefault(pid, {}).setdefault(name, None)
     stats["project_candidates"] = len(cand)
-    to_review = [p for p in papers if p.id in s and (s[p.id]["relevance"] >= settings.SCREEN_MIN_RELEVANCE
-                                                    or p.id in important or p.id in cand)]
-    to_review.sort(key=lambda p: -s[p.id]["relevance"])
+    gate = lambda p: (s1[p.id]["relevance"] >= settings.SCREEN_MIN_RELEVANCE or p.id in important or p.id in cand)
+    to_review = [p for p in pool if p.id in s1 and gate(p)]
+    for p in pool:   # an earlier pass no longer holds (project gone, gate raised): filtered, as a fresh screen would
+        if p.id in carried and not gate(p):
+            _save(p, status="FILTERED")
+    to_review = _by_priority(to_review, important, cand, first=lambda p: -s1[p.id]["relevance"])
     n = claude_budget.affordable("review", len(to_review))
     if n < len(to_review):
         await _say(log, f"Budget: reviewing {n} of {len(to_review)} papers; the rest stay NEW")
         stats["deferred"] += len(to_review) - n
         to_review = to_review[:n]
     await _say(log, f"Screen: {len(s)} scored, {len(to_review)} go to review")
-    rv = await review(to_review, runner, log, batch, projects=projects, candidates=cand)
+    rv = await review(to_review, runner, log, batch, projects=projects, candidates=cand, important=important)
     stats["reviewed"] = len(rv)
     to_deep = [p for p in to_review if p.id in rv and (rv[p.id]["verdict"] in PUSH_VERDICTS or p.id in important)]
     limit = deep_limit if deep_limit is not None else settings.DEEP_READ_MAX_PER_RUN
-    limit = min(limit, claude_budget.affordable("deep", len(to_deep)))
-    chosen = select_for_deep(to_deep, limit)
+    chosen = select_for_deep(to_deep, deep_cap(len(to_deep), limit))
     if len(chosen) < len(to_deep):
         await _say(log, f"Deep read: {len(chosen)} of {len(to_deep)} this run (cap / budget); the rest stay SCORED")
         stats["deferred"] += len(to_deep) - len(chosen)
@@ -626,7 +707,8 @@ async def backfill(start, end, deep_limit: int = 200,
     """
     Run the verdict pipeline over past days, newest first, one day per set of batches: papers the
     old pipeline scored get screen -> review -> deep read; papers this pipeline already reviewed but
-    never deep-read get their deep read. The monthly Claude budget still applies.
+    never deep-read get their deep read. `deep_limit` caps deep reads per day (<= 0 = budget only);
+    the monthly budget always applies.
     """
     from datetime import timedelta
     from src.services.usage_service import cost_since
@@ -647,9 +729,9 @@ async def backfill(start, end, deep_limit: int = 200,
             waiting = [p for p in papers if is_verdict_scored(p) and p.status == "SCORED"]
             await _say(log, f"Backfill {day}: {len(old)} to re-run, {len(waiting)} waiting for a deep read")
             try:
-                stats = await run_pipeline(old, runner, log=log, deep_limit=deep_limit) if old else {}
+                stats = await run_pipeline(old, runner, log=log, deep_limit=deep_limit, rescreen=True) if old else {}
                 if waiting:
-                    cap = min(deep_limit, affordable_deep(len(waiting)))
+                    cap = deep_cap(len(waiting), deep_limit)
                     done = await deep_read(select_for_deep(waiting, cap), runner, log, final=True)
                     stats["deep_read"] = stats.get("deep_read", 0) + len(done)
             except BudgetExceeded:
@@ -664,10 +746,6 @@ async def backfill(start, end, deep_limit: int = 200,
         return st
     finally:
         st.update(running=False, finished_at=datetime.now().isoformat())
-
-
-def affordable_deep(n: int) -> int:
-    return claude_budget.affordable("deep", n)
 
 
 # ---------------------------------------------------------------------------- run lock / backlog
@@ -709,8 +787,10 @@ def backlog() -> Dict[str, Any]:
     Papers the pipeline still owes work on, for the digest and the home page:
     deep_retry   - deep read failed, retried on the next run
     deep_gave_up - deep read failed DEEP_MAX_FAILURES times; needs an on-demand read
-    deep_waiting - reviewed as worth reading, waiting for a deep-read slot (nightly cap or budget)
-    review_pending - passed the screen, review missing (failed or deferred); retried on the next run
+    deep_waiting - reviewed as worth reading (or by an important author), waiting for a deep-read slot
+                   (budget, or the optional DEEP_READ_MAX_PER_RUN cap)
+    review_pending - passed the screen, review missing (failed or deferred); the next run reviews it
+                     from its stored screen result (see stage1_of) without screening it again
     screen_pending - not screened yet (failed, deferred, or fetched since the last run)
     """
     with Session(engine) as s:
@@ -736,7 +816,7 @@ def backlog() -> Dict[str, Any]:
         key = "deep_gave_up" if n >= DEEP_MAX_FAILURES else "deep_retry" if n else "deep_waiting"
         out[key].append(item(p, err))
     for p in new:
-        if (_reason(p).get("stage1") or {}) and _reason(p).get("pipeline") == "verdict":
+        if stage1_of(p) is not None:
             out["review_pending"].append(item(p))
         else:
             out["screen_pending"] += 1

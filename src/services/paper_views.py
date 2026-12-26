@@ -19,7 +19,7 @@ def one_line_reason(p: Paper) -> str:
         return p.score_reason if isinstance(p.score_reason, str) and len(p.score_reason) < 200 else ""
     if not isinstance(d, dict):
         return ""
-    st = d.get("stage2") or d.get("stage1") or d
+    st = d.get("deep") or d.get("stage2") or d.get("stage1") or d   # final stage first, as paper_verdict
     return str(st.get("one_line_reason") or "") if isinstance(st, dict) else ""
 
 
@@ -93,6 +93,51 @@ def paper_verdict(p: Paper) -> Optional[str]:
         return None
     fin = r.get("deep") or r.get("stage2") or {}
     return fin.get("verdict") if isinstance(fin, dict) else None
+
+
+PICK_STATUSES = ("SUMMARIZED", "PUSHED")   # PUSHED is legacy, same as SUMMARIZED
+PICK_VERDICTS = ("must_read", "worth_reading")
+PICK_ORDER = {"must_read": 0, "worth_reading": 1}
+
+
+def _reason(p: Paper) -> dict:
+    try:
+        r = json.loads(p.score_reason) if p.score_reason else {}
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return r if isinstance(r, dict) else {}
+
+
+def is_boosted(p: Paper) -> bool:
+    """The deep read lifted the score because of an important author (score_reason["boost"])."""
+    b = _reason(p).get("boost")
+    return isinstance(b, dict) and b.get("reason") == "important_author"
+
+
+def is_pick(p: Paper, threshold: Optional[int] = None) -> bool:
+    """
+    A paper in the user's picks (/picks, the run record's key papers, `picks_only` lists): SUMMARIZED (or
+    legacy PUSHED) with a final verdict (paper_verdict) of Must Read / Worth Reading, or kept by the
+    important-author boost at a score >= SCORE_THRESHOLD whatever its verdict.
+    """
+    if p.status not in PICK_STATUSES:
+        return False
+    if paper_verdict(p) in PICK_VERDICTS:
+        return True
+    if threshold is None:
+        from src.config import settings
+        threshold = int(settings.SCORE_THRESHOLD)
+    return is_boosted(p) and (p.score or 0) >= threshold
+
+
+def pick_rank(p: Paper) -> tuple:
+    """Order inside a set of picks: Must Read, Worth Reading, boosted, then by score (high first)."""
+    return (PICK_ORDER.get(paper_verdict(p), 2), -(p.score or 0))
+
+
+def pick_label(p: Paper) -> str:
+    """"Must Read" / "Worth Reading", or "Important author" for a boosted pick."""
+    return {"must_read": "Must Read", "worth_reading": "Worth Reading"}.get(paper_verdict(p)) or "Important author"
 
 
 def reading_badges(session, ids: List[str]) -> Dict[str, dict]:

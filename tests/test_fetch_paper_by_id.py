@@ -290,3 +290,64 @@ class TestAuthorsAPIWithSpecialChars:
         data = resp.json()
         assert len(data) == 1
         assert data[0]["id"] == "1"
+
+
+# ---------------------------------------------------------------------------
+# Dates: published_at = v1, updated_at = latest version (same as the arXiv API path)
+# ---------------------------------------------------------------------------
+
+MULTI_VERSION_HTML = """
+<html><body>
+<h1 class="title mathjax"><span class="descriptor">Title:</span> Versioned Paper</h1>
+<blockquote class="abstract mathjax"><span class="descriptor">Abstract:</span> A.</blockquote>
+<div class="authors"><span class="descriptor">Authors:</span><a href="#">Imra Vantel</a></div>
+<div class="dateline">
+    [Submitted on 27 Jan 2025 (<a href="https://arxiv.org/abs/2501.00001v1">v1</a>), last revised 3 Mar 2025 (this version, v3)]
+</div>
+<td class="tablecell subjects"><span class="primary-subject">CV (cs.CV)</span></td>
+<div class="submission-history">
+  <strong><a href="/abs/2501.00001v2" rel="nofollow">[v2]</a></strong>
+      Mon, 10 Feb 2025 08:00:00 UTC (1,300 KB)<br/>
+  <strong><a href="/abs/2501.00001v1" rel="nofollow">[v1]</a></strong>
+      Mon, 27 Jan 2025 18:59:55 UTC (1,234 KB)<br/>
+  <strong>[v3]</strong>
+      Mon, 3 Mar 2025 09:30:00 UTC (1,400 KB)<br/>
+</div>
+</body></html>
+"""
+
+
+def _fetch_html(html, pid="2501.00001"):
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.text = html
+    with patch("httpx.Client") as mock_client_cls:
+        mock_client = MagicMock()
+        mock_client.__enter__ = MagicMock(return_value=mock_client)
+        mock_client.__exit__ = MagicMock(return_value=False)
+        mock_client.get.return_value = mock_response
+        mock_client_cls.return_value = mock_client
+        return ArxivFetcher().fetch_paper_by_id(pid)
+
+
+class TestSubmissionDates:
+    def test_multi_version_uses_v1_for_published_and_latest_for_updated(self):
+        [paper] = _fetch_html(MULTI_VERSION_HTML)
+        assert paper.published_at == datetime(2025, 1, 27, 18, 59, 55)   # v1, even though listed second
+        assert paper.updated_at == datetime(2025, 3, 3, 9, 30)           # v3
+
+    def test_dateline_fallback_is_v1(self):
+        html = MULTI_VERSION_HTML.split('<div class="submission-history">')[0] + "</body></html>"
+        [paper] = _fetch_html(html)
+        assert paper.published_at == datetime(2025, 1, 27)
+        assert paper.updated_at == datetime(2025, 3, 3)
+
+    def test_single_version_dates_match(self):
+        [paper] = _fetch_html(ARXIV_HTML_2601_22853, "2601.22853")
+        assert paper.published_at == paper.updated_at == datetime(2025, 1, 27, 18, 59, 55)
+
+    def test_helper_edge_cases(self):
+        from src.services.arxiv import _submission_dates
+        assert _submission_dates('<div class="dateline">[Submitted on 5 Feb 2025]</div>') == (
+            datetime(2025, 2, 5), datetime(2025, 2, 5))
+        assert _submission_dates("<html>no dates</html>") == (None, None)

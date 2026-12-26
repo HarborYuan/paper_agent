@@ -83,10 +83,10 @@ arXiv fetch ─► ① screen (Haiku, title + abstract) ─► relevance ≥ SCR
                + translation (Haiku)                         ─► reading page, home page, Picks
 ```
 
-- Score: screen = 20 × relevance; review / deep read map the verdict onto a band — Must Read 92-99, Worth Reading 85-91, Skim 60-84, Skip 20-59 (position from novelty + evidence + reusability). Papers ≥ 85 end in `SUMMARIZED` and make the picks. Important authors are lifted to ≥ 90; a manual score overrides everything.
+- Score: screen = 20 × relevance; review / deep read map the verdict onto a band — Must Read 92-99, Worth Reading 85-91, Skim 60-84, Skip 20-59 (position from novelty + evidence + reusability). Papers ≥ 85 end in `SUMMARIZED` and make the picks. Important authors always get the deep read (they wait in `SCORED` whatever the review says) and are lifted to ≥ 90; a manual score overrides everything.
 - Every relevance judgement follows the profile's tiers (all core items equal; analyses, benchmarks and data count like methods; agents on any platform are agents).
 - Nightly stages go through the Message Batches API (one batch per stage, 50% off; anything unfinished after `BATCH_MAX_WAIT_MINUTES` is retried in real time). On-demand deep reads run in real time.
-- `CLAUDE_MONTHLY_BUDGET`, `OPENAI_MONTHLY_BUDGET` and `GEMINI_MONTHLY_BUDGET` each cap the estimated spend per billing cycle (`CLAUDE_BUDGET_RESET_DAY`); stages are trimmed or skipped once it is used up and the papers wait. `DEEP_READ_MAX_PER_RUN` caps deep reads per night (Must Read first).
+- `CLAUDE_MONTHLY_BUDGET`, `OPENAI_MONTHLY_BUDGET` and `GEMINI_MONTHLY_BUDGET` each cap the estimated spend per billing cycle (`CLAUDE_BUDGET_RESET_DAY`); stages are trimmed or skipped once it is used up and the papers wait (important authors first, then project candidates, then the newest). A paper that passed the screen but waits for its review is not screened again. `DEEP_READ_MAX_PER_RUN` optionally caps deep reads per run (Must Read first); `0` (the default) = unlimited (governed by monthly budget).
 - Papers scored by the old two-stage pipeline keep their scores; a deep read of such a paper reuses its old review.
 
 ### Embeddings & retrieval
@@ -175,7 +175,7 @@ docker-compose up -d
 | `OPENROUTER_API_KEY` | OpenRouter key: embeddings, and chat models when `CHAT_PROVIDER=openrouter` | — |
 | `CHAT_PROVIDER` | `anthropic` (Batch API available) or `openrouter` (real time only) | `anthropic` |
 | `LLM_MODEL_STAGE1` / `LLM_MODEL_STAGE2` / `LLM_MODEL_SUMMARY` / `LLM_MODEL_TRANSLATE` | Screen / review / deep read / translation models (non-Claude ids fall back to the defaults) | `claude-haiku-5-5` / `claude-sonnet-5-5` / `claude-sonnet-5-5` / `claude-haiku-5-5` |
-| `SCREEN_MIN_RELEVANCE` / `DEEP_READ_MAX_PER_RUN` | Screen tier needed for review / deep reads per night | `4` / `12` |
+| `SCREEN_MIN_RELEVANCE` / `DEEP_READ_MAX_PER_RUN` | Screen tier needed for review / deep reads per run (`0` = unlimited, governed by monthly budget) | `4` / `0` |
 | `LLM_USE_BATCH` / `BATCH_MAX_WAIT_MINUTES` | Message Batches API for nightly stages / wait before real-time retry | `true` / `240` |
 | `CLAUDE_MONTHLY_BUDGET` / `OPENAI_MONTHLY_BUDGET` / `GEMINI_MONTHLY_BUDGET` | Spend cap per billing cycle (USD) for each model family | `80` each |
 | `CLAUDE_BUDGET_RESET_DAY` | Day of month every cycle resets | `1` |
@@ -241,7 +241,7 @@ All endpoints are served under the **`/api`** prefix (e.g. `GET /api/papers`) so
 | `POST` / `GET` | `/api/papers/backfill-verdicts?start=&end=&deep_limit=` | Re-run the pipeline over a publication-date range in the background (Batch API, newest day first) / its progress |
 | `POST` | `/api/papers/mark-pushed?start=&end=` | Legacy: set `SUMMARIZED` papers of a date range to `PUSHED` (no effect on any view); returns `{"marked": n}` |
 | `GET` | `/api/pipeline/backlog` | What the pipeline still owes: deep reads to retry, given up, and queue sizes |
-| `GET` | `/api/pipeline/last-run?trigger=` | Latest nightly run (`trigger=scheduled` for the scheduled one only): `{"run": {id, trigger, status (ok / failed / running / interrupted), started_at, finished_at (UTC), fetch_error, error, counts {fetched, scored, reviewed, deep_read, key}, cost_usd}, "key_papers": [{id, title, verdict, score, tldr, published_at}]}` — key papers = deep-read in that run and Must Read / Worth Reading; `{"run": null, "key_papers": []}` before the first run |
+| `GET` | `/api/pipeline/last-run?trigger=` | Latest nightly run (`trigger=scheduled` for the scheduled one only): `{"run": {id, trigger, status (ok / failed / running / interrupted), started_at, finished_at (UTC), fetch_error, error, counts {fetched, scored, reviewed, deep_read, key}, cost_usd}, "key_papers": [{id, title, verdict, score, tldr, published_at}]}` — key papers = deep-read in that run and picks (`verdict` "Must Read" / "Worth Reading", or "Important author" when the important-author boost kept it); `{"run": null, "key_papers": []}` before the first run |
 | `PATCH` | `/api/papers/{id}/score?score=N` | Set a manual score (overrides AI, disables re-scoring) |
 | `POST` | `/api/papers/re-score-date?date=YYYY-MM-DD` | Re-run the pipeline on all papers of a date (Batch API) |
 | `GET` / `POST` / `PATCH` / `DELETE` | `/api/projects` · `/api/projects/{id or name}` | List / create (`name`, `description`, `keywords`, `seed_paper_ids`) / edit / delete projects |
@@ -250,7 +250,7 @@ All endpoints are served under the **`/api`** prefix (e.g. `GET /api/papers`) so
 | `GET` | `/api/claude/budget` · `/api/claude/models` | Spend this billing cycle vs the cap · Claude models with list prices |
 | `GET` | `/api/papers/feed?before=YYYY-MM-DD&min_score=N` | Home-page feed: the newest day on or before `before` with a paper scoring ≥ `min_score`, all such papers as light card records, the day's total and `next` (the next earlier such day, `null` at the end) |
 | `GET` | `/api/papers/start-date` · `/api/papers/next-date?date=` | Pagination helpers for the day-by-day feed |
-| `GET` | `/api/papers/recent?days=&min_score=&status=&category=&limit=&compact=` | Recent papers, newest first (compact by default) |
+| `GET` | `/api/papers/recent?days=&min_score=&status=&category=&limit=&compact=&picks_only=` | Recent papers, newest first (compact by default). `min_score` filters the current score of any status (includes SCORED papers still waiting for their deep read); `picks_only=true` = exactly the Picks set (deep-read Must Read / Worth Reading, or kept by the important-author boost) |
 | `GET` | `/api/authors` | Ranked author list (optional `?days=N`; no web page since 2.1.5) |
 | `POST` | `/api/authors/lookup` | `{"names": [...], "days"?, "min_score"?, "limit_per_author", "mark_important"?}` — fuzzy people-of-interest lookup: matched name variants + their papers |
 | `POST` | `/api/authors/bulk` · `/api/authors/reindex` | Upsert many authors (is_important, bio, website, affiliation) · rebuild the fuzzy name index |

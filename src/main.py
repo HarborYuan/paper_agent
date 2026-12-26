@@ -28,7 +28,8 @@ from src.services.settings_service import (
 from src.services.model_catalog import model_catalog
 from src.services.usage_service import usage_summary
 from src.services import embedding_service
-from src.services.paper_views import compact_paper, card_paper, reading_badges, paper_verdict
+from src.services.paper_views import (PICK_STATUSES, card_paper, compact_paper, is_pick, pick_rank,
+                                      reading_badges)
 from src.services import author_index as author_index_service
 from src.services import bibtex_service
 from src.services import verdict_pipeline, reading_page, claude_budget, project_service, run_service
@@ -300,18 +301,31 @@ def recent_papers(
     category: Optional[str] = None,
     limit: int = 100,
     compact: bool = True,
+    picks_only: bool = Query(False, description="Only the user's picks, as on /picks: deep-read (SUMMARIZED / "
+                                                "PUSHED) Must Read / Worth Reading, or kept by the important-author boost"),
     session: Session = Depends(get_session),
 ):
-    """Recent papers (newest first; ties by score) with optional score/status/category filters. Compact by default."""
+    """
+    Recent papers (newest first; ties by score) with optional score/status/category filters. Compact by default.
+    `min_score` filters on the current score of any status: `min_score=85` alone also returns papers still
+    waiting for their deep read (status SCORED, score from the review). `picks_only=true` narrows to the
+    picks set (paper_views.is_pick), the same as /picks and the run record's key papers.
+    """
     q = select(Paper).where(Paper.published_at >= datetime.now() - timedelta(days=days))
     if min_score is not None:
         q = q.where(Paper.score >= min_score)
     if status:
         q = q.where(Paper.status.in_([x.strip() for x in status.split(",") if x.strip()]))
+    if picks_only:
+        q = q.where(Paper.status.in_(PICK_STATUSES))
     if category:
         q = q.where(Paper.category_primary == category)
-    q = q.order_by(Paper.published_at.desc(), Paper.score.desc()).limit(max(1, min(limit, 1000)))
-    papers = session.exec(q).all()
+    q = q.order_by(Paper.published_at.desc(), Paper.score.desc())
+    n = max(1, min(limit, 1000))
+    if picks_only:
+        papers = [p for p in session.exec(q.options(defer(Paper.full_text))).all() if is_pick(p)][:n]
+    else:
+        papers = session.exec(q.limit(n)).all()
     return [compact_paper(p) for p in papers] if compact else papers
 
 
@@ -505,7 +519,8 @@ def pipeline_last_run(trigger: Optional[str] = Query(None, pattern="^(scheduled|
     """
     The latest nightly run (scheduled or manual "Fetch New"; `trigger=scheduled` for the scheduled one only):
     status, counts, fetch / crash errors, LLM cost, and its key papers (deep-read in that run, Must Read /
-    Worth Reading). {"run": null, "key_papers": []} before the first recorded run.
+    Worth Reading, or "Important author" when the important-author boost kept it). {"run": null, "key_papers": []}
+    before the first recorded run.
     """
     return run_service.last_run(session, trigger)
 
@@ -804,7 +819,7 @@ async def rescore_date(date: str, background_tasks: BackgroundTasks, push: bool 
         async def job():
             from src.services.claude_runner import ClaudeRunner
             async with verdict_pipeline.RUN_LOCK:   # waits for a nightly run or backfill to finish
-                await verdict_pipeline.run_pipeline(papers, ClaudeRunner(), log=logger.log)
+                await verdict_pipeline.run_pipeline(papers, ClaudeRunner(), log=logger.log, rescreen=True)
         background_tasks.add_task(job)
         return {"message": f"Started re-scoring {len(papers)} papers on {date} (Batch API)"}
         
@@ -835,7 +850,8 @@ def mark_pushed(start: str, end: str, session: Session = Depends(get_session)):
 async def backfill_verdicts(start: str, end: str, background_tasks: BackgroundTasks, deep_limit: int = 200):
     """
     Re-run the verdict pipeline over a date range (YYYY-MM-DD, inclusive), newest day first, as Batch API
-    jobs: screen -> review -> deep read with no nightly deep-read cap (`deep_limit` per day).
+    jobs: screen -> review -> deep read, every paper screened afresh, deep reads capped by `deep_limit` per
+    day instead of DEEP_READ_MAX_PER_RUN (<= 0 = no cap; the monthly budget always applies).
     Progress: GET /api/papers/backfill-verdicts.
     """
     if verdict_pipeline.BACKFILL.get("running") or verdict_pipeline.RUN_LOCK.locked():
@@ -1296,19 +1312,17 @@ app.include_router(api)
 
 @app.get("/picks")
 def picks_page(request: Request, date: Optional[str] = None, days: int = 7, session: Session = Depends(get_session)):
-    """Must Read / Worth Reading papers for `days` publication days ending at `date` (default: latest)."""
-    verdicts = ("must_read", "worth_reading")
-    rows = session.exec(select(Paper).where(Paper.status.in_(["SUMMARIZED", "PUSHED"])).options(defer(Paper.full_text))
+    """Picks (paper_views.is_pick: Must Read / Worth Reading, or kept by the important-author boost) for
+    `days` publication days ending at `date` (default: latest)."""
+    rows = session.exec(select(Paper).where(Paper.status.in_(PICK_STATUSES)).options(defer(Paper.full_text))
                         .order_by(Paper.published_at.desc()).limit(3000)).all()
-
-    verdict_of = paper_verdict
-    picks = [p for p in rows if verdict_of(p) in verdicts]
+    picks = [p for p in rows if is_pick(p)]
     all_days = sorted({p.published_at.strftime("%Y-%m-%d") for p in picks}, reverse=True)
     end = date if date in all_days else (all_days[0] if all_days else None)
     i = all_days.index(end) if end else 0
     window = all_days[i:i + days]
-    by_day = [(d, sorted([p for p in picks if p.published_at.strftime("%Y-%m-%d") == d],
-                         key=lambda p: (verdict_of(p) != "must_read", -(p.score or 0)))) for d in window]
+    by_day = [(d, sorted([p for p in picks if p.published_at.strftime("%Y-%m-%d") == d], key=pick_rank))
+              for d in window]
     ids = [p.id for _, ps in by_day for p in ps]
     readings = reading_badges(session, ids)
     projects = {pid: project_service.projects_of(pid) for pid in ids}

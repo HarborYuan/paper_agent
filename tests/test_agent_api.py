@@ -111,3 +111,28 @@ def test_recent_papers(client, seeded):
     assert len(r.json()) == 2 and "tldr" in r.json()[0]
     r = client.get("/api/papers/recent", params={"days": 7, "compact": "false"})
     assert "summary_generic" in r.json()[0]
+
+
+def test_recent_papers_picks_only(client, session):
+    now = datetime.now()
+    boost = {"reason": "important_author", "from": 70, "to": 90}
+    rows = [  # (id, status, score, score_reason, days ago)
+        ("p1", "SUMMARIZED", 93, {"deep": {"verdict": "must_read", "one_line_reason": "deep reason"},
+                                  "stage2": {"verdict": "worth_reading", "one_line_reason": "review reason"}}, 1),
+        ("p2", "SCORED", 90, {"stage2": {"verdict": "must_read"}}, 2),                    # deep read pending
+        ("p3", "SUMMARIZED", 90, {"deep": {"verdict": "skim"}, "boost": boost}, 3),       # important-author pick
+        ("p4", "SUMMARIZED", 86, {"deep": {"verdict": "skim"}}, 4),                       # not a pick
+        ("p5", "PUSHED", 88, {"stage2": {"verdict": "worth_reading"}}, 5),                # legacy pick
+    ]
+    for pid, status, score, reason, ago in rows:
+        session.add(Paper(id=pid, title=f"Paper {pid}", authors="[]", summary_generic="s",
+                          published_at=now - timedelta(days=ago), category_primary="cs.CV", all_categories="[]",
+                          pdf_url="", score=score, status=status, score_reason=json.dumps(reason)))
+    session.commit()
+    default = client.get("/api/papers/recent", params={"days": 7, "min_score": 85}).json()
+    assert [p["id"] for p in default] == ["p1", "p2", "p3", "p4", "p5"]     # unchanged: any status
+    assert default[0]["reason"] == "deep reason"
+    picks = client.get("/api/papers/recent", params={"days": 7, "min_score": 85, "picks_only": True}).json()
+    assert [p["id"] for p in picks] == ["p1", "p3", "p5"]
+    assert [p["id"] for p in client.get("/api/papers/recent", params={"days": 7, "picks_only": True,
+                                                                        "limit": 2}).json()] == ["p1", "p3"]
