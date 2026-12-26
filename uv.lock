@@ -794,7 +794,7 @@ wheels = [
 
 [[package]]
 name = "paper-agent"
-version = "2.1.16"
+version = "2.1.17"
 source = { virtual = "." }
 dependencies = [
     { name = "anthropic" },
