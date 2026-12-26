@@ -534,7 +534,7 @@ async def run_pipeline(papers: List[Paper], runner: Optional[ClaudeRunner] = Non
         return stats
     n = claude_budget.affordable("screen", len(papers))
     if n < len(papers):
-        await _say(log, f"Claude budget: screening {n} of {len(papers)} papers ({claude_budget.status()})")
+        await _say(log, f"Budget: screening {n} of {len(papers)} papers ({claude_budget.status()})")
         stats["deferred"] += len(papers) - n
         papers = papers[:n]
     if not papers:
@@ -557,7 +557,7 @@ async def run_pipeline(papers: List[Paper], runner: Optional[ClaudeRunner] = Non
     to_review.sort(key=lambda p: -s[p.id]["relevance"])
     n = claude_budget.affordable("review", len(to_review))
     if n < len(to_review):
-        await _say(log, f"Claude budget: reviewing {n} of {len(to_review)} papers; the rest stay NEW")
+        await _say(log, f"Budget: reviewing {n} of {len(to_review)} papers; the rest stay NEW")
         stats["deferred"] += len(to_review) - n
         to_review = to_review[:n]
     await _say(log, f"Screen: {len(s)} scored, {len(to_review)} go to review")
@@ -585,7 +585,7 @@ async def deep_read_on_demand(paper_id: str, log=None) -> Optional[dict]:
     if p is None:
         return None
     if claude_budget.affordable("deep", 3) < 3:   # real time costs ~2x batch; keep a margin
-        raise BudgetExceeded(f"Claude budget nearly used up: {claude_budget.status()}")
+        raise BudgetExceeded(f"Budget nearly used up: {claude_budget.status()}")
     runner = ClaudeRunner(use_batch=False)
     if provisional_review(p) is None:   # never reviewed (old two-stage reviews are reused)
         await review([p], runner, log, batch=False)

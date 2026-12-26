@@ -247,7 +247,7 @@ export default function Settings() {
                             <Chip ok={chatOk}>{chatKeyLabel} {chatOk ? 'configured' : 'missing'}</Chip>
                             <Chip ok={chatBatch}>Batch API {chatBatch ? 'available' : 'n/a (real time)'}</Chip>
                             <Chip ok={openrouterOk}>Embeddings → OpenRouter {openrouterOk ? '' : '(no key)'}</Chip>
-                            {budget && <Chip ok={budget.remaining > 0}>${budget.spent.toFixed(2)} / ${budget.budget} this cycle</Chip>}
+                            {budget && <Chip ok={budget.remaining > 0}>{budget.family} ${budget.spent.toFixed(2)} / ${budget.budget} this cycle</Chip>}
                         </div>
                     )}
                 </section>
@@ -278,15 +278,17 @@ export default function Settings() {
                             {budget && (
                                 <div className="pa-budget">
                                     <div className="lbl">
-                                        <span>Spent this cycle (since {new Date(budget.cycle_start).toLocaleDateString()})</span>
+                                        <span>Spent on {budget.family} this cycle (since {new Date(budget.cycle_start).toLocaleDateString()})</span>
                                         <b>${budget.spent.toFixed(2)} / ${budget.budget}</b>
                                     </div>
                                     <div className={`bar ${spentPct > 90 ? 'over' : ''}`}><span style={{ width: `${spentPct}%` }} /></div>
-                                    <p className="desc">List-price estimate of chat-model calls (any provider, batch discount included) from the call log. When it is used up, stages are trimmed or skipped and the papers wait for the next cycle; on-demand deep reads are refused.</p>
+                                    <p className="desc">List-price estimate of the current provider's calls (batch discount included) from the call log. When it is used up, stages are trimmed or skipped and the papers wait for the next cycle; on-demand deep reads are refused.</p>
                                 </div>
                             )}
                             <Grid>
                                 {F('CLAUDE_MONTHLY_BUDGET')}
+                                {F('OPENAI_MONTHLY_BUDGET')}
+                                {F('GEMINI_MONTHLY_BUDGET')}
                                 {F('CLAUDE_BUDGET_RESET_DAY')}
                                 {F('LLM_USE_BATCH', chatBatch
                                     ? { description: `${providerLabel} Batch API: 50% cheaper; results usually within an hour (up to 24 h), unfinished requests are retried in real time.` }

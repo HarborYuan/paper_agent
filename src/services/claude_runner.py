@@ -19,6 +19,7 @@ import asyncio
 import json
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
@@ -404,7 +405,11 @@ class ClaudeRunner:
                     await asyncio.sleep(min(self.poll_seconds, 15) * (attempt + 1))
         # retry anything missing or failed (except refusals) once in real time
         retry = [r for r in reqs if r.key not in out or (out[r.key].error and out[r.key].error != "refusal")]
+        reasons = Counter(out[r.key].error if r.key in out else "no result returned" for r in retry)
+        by_group = Counter((r.task, r.model) for r in retry)
         if retry:
+            await self._log(log, "  - Batch failures: " + ", ".join(f"{n}x {t} {m}" for (t, m), n in by_group.items())
+                            + "; reasons: " + "; ".join(f"{n}x {e}" for e, n in reasons.most_common(3)))
             await self._log(log, f"  - Retrying {len(retry)} request(s) in real time")
             out.update(await self.run_realtime(retry))
         return out

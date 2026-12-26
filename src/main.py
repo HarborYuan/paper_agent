@@ -556,7 +556,7 @@ async def trigger_deep_read(paper_id: str, background_tasks: BackgroundTasks, fo
     verdict_pipeline._upsert_reading(paper_id, status="PENDING", error=None)
 
     if claude_budget.affordable("deep", 3) < 3:
-        raise HTTPException(status_code=429, detail=f"Claude budget nearly used up: {claude_budget.status()}")
+        raise HTTPException(status_code=429, detail=f"Budget nearly used up: {claude_budget.status()}")
 
     async def job():
         try:
@@ -675,7 +675,7 @@ def list_claude_models(provider: Optional[str] = None):
 
 @api.get("/claude/budget")
 def get_claude_budget():
-    """Chat-model spend (any CHAT_PROVIDER) this billing cycle vs CLAUDE_MONTHLY_BUDGET (list-price estimate)."""
+    """Spend this billing cycle vs budget (list-price estimate): the current provider's, plus every family's in `families`."""
     return claude_budget.status()
 
 

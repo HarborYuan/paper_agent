@@ -5,7 +5,7 @@
   </p>
   <p align="center">
     <a href="https://github.com/HarborYuan/paper_agent/actions/workflows/docker-publish.yml"><img src="https://github.com/HarborYuan/paper_agent/actions/workflows/docker-publish.yml/badge.svg" alt="Docker Build"></a>
-    <img src="https://img.shields.io/badge/version-2.1.5-cyan" alt="Version">
+    <img src="https://img.shields.io/badge/version-2.1.15-cyan" alt="Version">
     <img src="https://img.shields.io/badge/python-3.13+-blue?logo=python&logoColor=white" alt="Python">
     <img src="https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white" alt="FastAPI">
     <img src="https://img.shields.io/badge/React-61DAFB?logo=react&logoColor=black" alt="React">
@@ -86,7 +86,7 @@ arXiv fetch ─► ① screen (Haiku, title + abstract) ─► relevance ≥ SCR
 - Score: screen = 20 × relevance; review / deep read map the verdict onto a band — Must Read 92-99, Worth Reading 85-91, Skim 60-84, Skip 20-59 (position from novelty + evidence + reusability). Papers ≥ 85 end in `SUMMARIZED` and make the picks. Important authors are lifted to ≥ 90; a manual score overrides everything.
 - Every relevance judgement follows the profile's tiers (all core items equal; analyses, benchmarks and data count like methods; agents on any platform are agents).
 - Nightly stages go through the Message Batches API (one batch per stage, 50% off; anything unfinished after `BATCH_MAX_WAIT_MINUTES` is retried in real time). On-demand deep reads run in real time.
-- `CLAUDE_MONTHLY_BUDGET` caps the estimated spend per billing cycle (`CLAUDE_BUDGET_RESET_DAY`); stages are trimmed or skipped once it is used up and the papers wait. `DEEP_READ_MAX_PER_RUN` caps deep reads per night (Must Read first).
+- `CLAUDE_MONTHLY_BUDGET`, `OPENAI_MONTHLY_BUDGET` and `GEMINI_MONTHLY_BUDGET` each cap the estimated spend per billing cycle (`CLAUDE_BUDGET_RESET_DAY`); stages are trimmed or skipped once it is used up and the papers wait. `DEEP_READ_MAX_PER_RUN` caps deep reads per night (Must Read first).
 - Papers scored by the old two-stage pipeline keep their scores; a deep read of such a paper reuses its old review.
 
 ### Embeddings & retrieval
@@ -131,6 +131,8 @@ LLM_MODEL_STAGE1="claude-haiku-5-5"     # screen
 LLM_MODEL_STAGE2="claude-sonnet-5-5"    # review
 LLM_MODEL_SUMMARY="claude-sonnet-5-5"   # deep read
 CLAUDE_MONTHLY_BUDGET=80
+OPENAI_MONTHLY_BUDGET=80
+GEMINI_MONTHLY_BUDGET=80
 ```
 
 ### 3. Run
@@ -175,7 +177,8 @@ docker-compose up -d
 | `LLM_MODEL_STAGE1` / `LLM_MODEL_STAGE2` / `LLM_MODEL_SUMMARY` / `LLM_MODEL_TRANSLATE` | Screen / review / deep read / translation models (non-Claude ids fall back to the defaults) | `claude-haiku-5-5` / `claude-sonnet-5-5` / `claude-sonnet-5-5` / `claude-haiku-5-5` |
 | `SCREEN_MIN_RELEVANCE` / `DEEP_READ_MAX_PER_RUN` | Screen tier needed for review / deep reads per night | `4` / `12` |
 | `LLM_USE_BATCH` / `BATCH_MAX_WAIT_MINUTES` | Message Batches API for nightly stages / wait before real-time retry | `true` / `240` |
-| `CLAUDE_MONTHLY_BUDGET` / `CLAUDE_BUDGET_RESET_DAY` | Spend cap per billing cycle (USD) / day the cycle resets | `80` / `1` |
+| `CLAUDE_MONTHLY_BUDGET` / `OPENAI_MONTHLY_BUDGET` / `GEMINI_MONTHLY_BUDGET` | Spend cap per billing cycle (USD) for each model family | `80` each |
+| `CLAUDE_BUDGET_RESET_DAY` | Day of month every cycle resets | `1` |
 | `PROJECT_SIM_THRESHOLD` | Embedding cosine for project recall | `0.74` |
 | `HOT_ENABLED` / `HOT_MIN_UPVOTES` / `HOT_MIN_STARS` / `HOT_LOOKBACK_DAYS` | Hot lane: add popular HF Daily Papers to the library | `true` / `50` / `500` / `7` |
 | `SUMMARY_LANGUAGE` | `EN` or `CN` | `EN` |

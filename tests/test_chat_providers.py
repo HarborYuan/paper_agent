@@ -434,7 +434,14 @@ async def test_gemini_inline_batch_per_model_with_retry(db):
     srv = GeminiServer(fail_keys={"r1"}, drop_keys={"r2"})
     reqs = [_req("k0", model="gemini-3.1-pro-preview"), _req("k1", model="gemini-3.1-pro-preview"),
             _req("k2", model="gemini-3.1-pro-preview"), _req("t0", model="gemini-3.1-flash-lite", task="translate")]
-    res = await ClaudeRunner(provider="gemini", client=srv.client(), use_batch=True, poll_seconds=0).run(reqs)
+    logs = []
+
+    async def log(m):
+        logs.append(m)
+    res = await ClaudeRunner(provider="gemini", client=srv.client(), use_batch=True, poll_seconds=0).run(reqs, log)
+    failures = next(m for m in logs if "Batch failures" in m)
+    assert "2x" in failures and "gemini-3.1-pro-preview" in failures
+    assert "batch error" in failures and "no result returned" in failures
     assert all(r.ok for r in res.values())
     assert res["k0"].batch and res["t0"].batch and not res["k1"].batch and not res["k2"].batch
     assert sorted(j["model"] for j in srv.jobs.values()) == ["gemini-3.1-flash-lite", "gemini-3.1-pro-preview"]
@@ -693,8 +700,9 @@ def test_models_endpoint_per_provider(client):
 
 
 # ============================================================================ budget
-def test_budget_counts_every_chat_provider(db, monkeypatch):
-    monkeypatch.setattr(claude_budget.settings, "CLAUDE_MONTHLY_BUDGET", 10)
+def test_budget_is_separate_per_model_family(db, monkeypatch):
+    for k, v in (("CLAUDE_MONTHLY_BUDGET", 10), ("OPENAI_MONTHLY_BUDGET", 5), ("GEMINI_MONTHLY_BUDGET", 4)):
+        monkeypatch.setattr(claude_budget.settings, k, v)
     with Session(db) as s:
         s.add(LLMUsage(task="score_stage1", model="claude-haiku-5-5 (batch)", cost=1.0))
         s.add(LLMUsage(task="score_stage2", model="gpt-5.4-mini (batch)", cost=2.0))
@@ -706,6 +714,12 @@ def test_budget_counts_every_chat_provider(db, monkeypatch):
         s.add(LLMUsage(task="score_stage1", model="deepseek/deepseek-v4-flash", cost=9.0))  # old OpenRouter setup
         s.add(LLMUsage(task="score_stage1", model="gpt-5.4", cost=100.0, created_at=datetime(2020, 1, 1)))  # old cycle
         s.commit()
-    st = claude_budget.status()
-    assert st["spent"] == pytest.approx(6.75) and st["remaining"] == pytest.approx(3.25)
-    assert claude_budget.affordable("deep", 100) == int(3.25 // claude_budget.EST["deep"])
+    expected = {"anthropic": ("claude", 1.25, 8.75), "openrouter": ("claude", 1.25, 8.75),
+                "openai": ("openai", 2.5, 2.5), "gemini": ("gemini", 3.0, 1.0)}
+    for provider, (family, spent, remaining) in expected.items():
+        monkeypatch.setattr(claude_budget.settings, "CHAT_PROVIDER", provider)
+        st = claude_budget.status()
+        assert st["family"] == family and st["provider"] == provider
+        assert st["spent"] == pytest.approx(spent) and st["remaining"] == pytest.approx(remaining)
+        assert claude_budget.affordable("deep", 1000) == int(st["remaining"] // claude_budget.EST["deep"])
+        assert {f: v["spent"] for f, v in st["families"].items()} == pytest.approx({"claude": 1.25, "openai": 2.5, "gemini": 3.0})

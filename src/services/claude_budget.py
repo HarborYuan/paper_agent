@@ -6,25 +6,25 @@ Spend = sum of llmusage.cost of every chat-model call since the start of the cur
 o3..., gemini-*, with " (batch)" / " (openrouter)" suffixes). Embeddings (OpenRouter key, billed
 separately) and rows from the old OpenRouter-only setup ("vendor/model" ids) are not counted.
 Costs are list-price estimates written by claude_runner (batch halved), so they track the provider's
-bill closely but not exactly; keep CLAUDE_MONTHLY_BUDGET a bit under the real credit to leave headroom.
-The setting names keep their historical CLAUDE_ prefix.
+bill closely but not exactly; keep each budget a bit under the real credit to leave headroom.
+Each model family (claude / openai / gemini) has its own budget; the pipeline is guarded by the one of
+the current CHAT_PROVIDER.
 """
 from datetime import datetime
-from typing import Dict
+from typing import Any, Dict
 
-from sqlalchemy import and_, func, or_
+from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
 from src.config import settings
 
 NON_CHAT_TASKS = ("embed",)   # llmusage tasks that are not chat-model calls
-# llmusage.model prefixes of chat models billed against the budget (every CHAT_PROVIDER)
-CHAT_MODEL_PREFIXES = ("claude-", "gpt-", "chatgpt-", "gemini-") + tuple(f"o{d}" for d in range(1, 10))
-
-
-def chat_usage_filter(model_col, task_col):
-    """SQL condition selecting the llmusage rows that count against the chat budget."""
-    return and_(or_(*(model_col.like(f"{p}%") for p in CHAT_MODEL_PREFIXES)), task_col.not_in(NON_CHAT_TASKS))
+# model family -> (llmusage.model prefixes, budget setting); anthropic and openrouter both run Claude models
+FAMILIES = {
+    "claude": (("claude-",), "CLAUDE_MONTHLY_BUDGET"),
+    "openai": (("gpt-", "chatgpt-") + tuple(f"o{d}" for d in range(1, 10)), "OPENAI_MONTHLY_BUDGET"),
+    "gemini": (("gemini-",), "GEMINI_MONTHLY_BUDGET"),
+}
 
 # Rough per-request costs (batch prices) used to size a stage before submitting it.
 EST = {"screen": 0.0003, "review": 0.015, "deep": 0.08}
@@ -40,20 +40,34 @@ def cycle_start(now: datetime = None) -> datetime:
     return start
 
 
-def spent(now: datetime = None) -> float:
+def _family(provider: str) -> str:
+    return provider if provider in FAMILIES else "claude"   # anthropic / openrouter
+
+
+def spent(now: datetime = None, family: str = None) -> float:
+    """Spend this cycle on one family's models (default: the current CHAT_PROVIDER's)."""
     from src.database import engine
     from src.models import LLMUsage
+    prefixes = FAMILIES[family or _family(settings.CHAT_PROVIDER)][0]
     with Session(engine) as s:
         v = s.exec(select(func.sum(LLMUsage.cost)).where(
-            LLMUsage.created_at >= cycle_start(now), chat_usage_filter(LLMUsage.model, LLMUsage.task))).one()
+            LLMUsage.created_at >= cycle_start(now), LLMUsage.task.not_in(NON_CHAT_TASKS),
+            or_(*(LLMUsage.model.like(f"{p}%") for p in prefixes)))).one()
     return float(v or 0.0)
 
 
-def status(now: datetime = None) -> Dict[str, float]:
-    sp = spent(now)
-    budget = float(settings.CLAUDE_MONTHLY_BUDGET)
-    return {"budget": budget, "spent": round(sp, 4), "remaining": round(budget - sp, 4),
-            "cycle_start": cycle_start(now).isoformat(), "provider": settings.CHAT_PROVIDER}
+def _numbers(family: str, now: datetime = None) -> Dict[str, float]:
+    sp = spent(now, family)
+    budget = float(getattr(settings, FAMILIES[family][1]))
+    return {"budget": budget, "spent": round(sp, 4), "remaining": round(budget - sp, 4)}
+
+
+def status(now: datetime = None) -> Dict[str, Any]:
+    """The current provider's budget at the top level, every family's under `families`."""
+    families = {f: _numbers(f, now) for f in FAMILIES}
+    current = _family(settings.CHAT_PROVIDER)
+    return {**families[current], "cycle_start": cycle_start(now).isoformat(), "provider": settings.CHAT_PROVIDER,
+            "family": current, "families": families}
 
 
 def affordable(kind: str, n: int) -> int:

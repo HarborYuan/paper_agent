@@ -172,7 +172,9 @@ def parse_response(req: ClaudeRequest, resp: Any, batch: bool) -> ClaudeResult:
 
 
 def _error_text(err: Any) -> str:
-    return f"batch error: {_g(err, 'message') or _g(err, 'code') or err}"[:500]
+    code, message, details = _g(err, "code"), _g(err, "message"), _g(err, "details")
+    text = " ".join(str(x) for x in (code, message, details) if x)
+    return f"batch error: {text or err}"[:500]
 
 
 # ---------------------------------------------------------------------------- backend

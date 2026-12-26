@@ -34,9 +34,11 @@ class Settings(BaseSettings):
     LLM_USE_BATCH: bool = True         # nightly runs go through the provider's Batch API (50% off)
     BATCH_MAX_WAIT_MINUTES: int = 240  # after this, unfinished batch requests are retried in real time
     FIGURE_DIR: str | None = None      # PDF crops of broken figures/tables; default: "figures" next to the SQLite DB
-    # Spend guard for the chat models of any provider (list-price estimate from the llmusage table, batch
-    # discount included). The names keep their historical CLAUDE_ prefix.
-    CLAUDE_MONTHLY_BUDGET: int = 80      # USD per billing cycle; stages are skipped once it is used up
+    # Spend guards per billing cycle (USD, list-price estimate from the llmusage table, batch discount
+    # included). Stages are skipped once the budget of the current CHAT_PROVIDER is used up.
+    CLAUDE_MONTHLY_BUDGET: int = 80      # Claude models (anthropic and openrouter)
+    OPENAI_MONTHLY_BUDGET: int = 80
+    GEMINI_MONTHLY_BUDGET: int = 80
     CLAUDE_BUDGET_RESET_DAY: int = 1       # day of month the billing cycle (and the included credits) resets
     DEEP_READ_MAX_PER_RUN: int = 12        # nightly cap on deep reads (must_read first, then by score)
     PROJECT_SIM_THRESHOLD: float = 0.74    # cosine (voyage-4) for a new paper to be a project candidate
