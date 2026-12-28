@@ -559,6 +559,69 @@ async def test_deep_read_fills_translation_gaps_once(db, monkeypatch):
     assert len(retried) == 1 and "[P1]" not in retried[0][1]["messages"][0]["content"]
 
 
+def test_unit_id_strips_brackets_copied_from_the_prompt():
+    assert [reading_service.unit_id(x) for x in ("P3", "[P3]", " [ F12 ] ", "[E1]")] == ["P3", "P3", "F12", "E1"]
+    assert reading_service.unit_id("not an id") == "not an id"
+    assert reading_service.unit_id(None) == ""
+
+
+@pytest.mark.asyncio
+async def test_deep_read_accepts_bracketed_unit_ids(db, monkeypatch):
+    """Some models answer with the ids as the prompt lists them ("[P1]"); before the fix none of those
+    translations matched a unit, the gap retry re-translated the whole paper and the page showed none."""
+    async def fake_units(pid, pdf_url=None):
+        return [dict(u) for u in UNITS]
+    monkeypatch.setattr(reading_service, "fetch_units", fake_units)
+
+    def bracketed(p):
+        sys_ = p.get("system", [{"text": ""}])[0]["text"]
+        if "You translate" in sys_:
+            return json.dumps({"translations": [{"id": "[P1]", "zh": "P1 译文"}, {"id": "[P2]", "zh": "P2 译文"}]})
+        if "final, full-text read" in sys_:
+            d = json.loads(_responder(p))
+            d["notes"][0]["ids"] = ["[P1]", "[P2]"]
+            d["notes"][0]["flags"][0]["id"] = "[P1]"
+            return json.dumps(d)
+        return _responder(p)
+    client = FakeClient(bracketed)
+    runner = ClaudeRunner(client=client, use_batch=True, poll_seconds=0)
+    await verdict_pipeline.deep_read(_deep_papers(db, "2611.00001"), runner, final=True)
+    r = verdict_pipeline.get_reading("2611.00001")
+    assert r["translations"] == {"P1": "P1 译文", "P2": "P2 译文"}
+    assert r["notes"][0]["ids"] == ["P1", "P2"]
+    assert [f["verified"] for f in r["notes"][0]["flags"]] == [True, False]
+    assert not [c for c in client.calls if c[0] == "stream"]   # nothing left to re-translate
+
+
+def test_stored_bracketed_reading_is_repaired_on_read(db):
+    """Readings written before the fix: "[P#]" translation keys (some also with plain keys from the gap
+    retry), bracketed note / flag ids. get_reading repairs them so the page shows the translations."""
+    units = [
+        {"id": "H0", "kind": "heading", "level": 2, "text": "Abstract", "section": "Abstract"},
+        {"id": "P1", "kind": "para", "text": "We present a critic for generated video.", "section": "Abstract"},
+        {"id": "H2", "kind": "heading", "level": 2, "text": "1 Introduction", "section": "1 Introduction"},
+        {"id": "P2", "kind": "para", "text": "Video generation is now omni-modal.", "section": "1 Introduction"},
+        {"id": "P3", "kind": "para", "text": "Specialist models are costly.", "section": "1 Introduction"},
+    ]
+    notes = [{"ids": ["P1"], "gist": "摘要要点", "flags": []},
+             {"ids": ["[P2]", "[P3]"], "gist": "引言要点",
+              "flags": [{"id": "[P2]", "span": "now omni-modal", "kind": "big_claim", "why": "w", "verified": False}]}]
+    translations = {"[P1]": "旧译文", "P1": "我们提出一个视频评测器。", "[P2]": "视频生成已是全模态。", "[P3]": "专用模型成本高。"}
+    with Session(db) as s:
+        s.add(_paper("2611.00010"))
+        s.add(PaperReading(paper_id="2611.00010", status="DONE", source="html", units=json.dumps(units),
+                           notes=json.dumps(notes), translations=json.dumps(translations, ensure_ascii=False)))
+        s.commit()
+    r = verdict_pipeline.get_reading("2611.00010")
+    assert r["translations"] == {"P1": "我们提出一个视频评测器。", "P2": "视频生成已是全模态。", "P3": "专用模型成本高。"}
+    assert r["notes"][1]["ids"] == ["P2", "P3"] and r["notes"][1]["flags"][0]["verified"] is True
+    html = reading_page.render(_paper("2611.00010"), r)
+    for zh in ("我们提出一个视频评测器。", "视频生成已是全模态。", "专用模型成本高。"):
+        assert zh in html
+    assert "旧译文" not in html
+    assert html.count("<span class=tag>Translation</span>") == 2
+
+
 @pytest.mark.asyncio
 async def test_long_papers_get_a_full_text_read(db, monkeypatch):
     monkeypatch.setattr(verdict_pipeline, "MAX_READING_UNITS", 2)

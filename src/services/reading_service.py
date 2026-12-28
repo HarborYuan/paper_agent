@@ -77,6 +77,35 @@ def _text(node) -> str:
     return re.sub(r"\s+", " ", "".join(out)).strip()
 
 
+_UNIT_ID = re.compile(r"\s*\[?\s*([A-Za-z]\d+)\s*\]?\s*")
+
+
+def unit_id(raw) -> str:
+    """A unit id as the units carry it ("P3"). Prompts list units as "[P3] text", and some models copy
+    the brackets into their answer ("[P3]"); such ids would match no unit and silently drop the note or
+    translation, so brackets and surrounding whitespace are stripped. Anything else is returned stripped."""
+    if not isinstance(raw, str):
+        return ""
+    m = _UNIT_ID.fullmatch(raw)
+    return m.group(1) if m else raw.strip()
+
+
+def normalize_reading(notes: List[dict], translations: Dict[str, str]) -> tuple:
+    """Notes (ids and flag ids) and translations keyed by plain unit ids. When a translation exists
+    under both "P3" and "[P3]" (a gap retry after a bracketed first answer), the plain key wins."""
+    for n in notes:
+        if isinstance(n, dict):
+            if isinstance(n.get("ids"), list):
+                n["ids"] = [unit_id(i) for i in n["ids"] if isinstance(i, str)]
+            for f in n.get("flags") or []:
+                if isinstance(f, dict) and "id" in f:
+                    f["id"] = unit_id(f["id"])
+    out: Dict[str, str] = {}
+    for k, v in sorted((translations or {}).items(), key=lambda kv: kv[0].strip().startswith("[")):
+        out.setdefault(unit_id(k), v)
+    return notes, out
+
+
 def needs_crop(unit: dict) -> bool:
     """Figures/tables whose LaTeXML rendering is unreliable (TikZ / scaled tables)."""
     html = unit.get("html") or ""

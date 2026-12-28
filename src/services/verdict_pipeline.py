@@ -423,6 +423,7 @@ def _apply_deep(p: Paper, d: dict, units, translations: Dict[str, str], model: s
     notes = _dicts(d.pop("notes", []))
     for n in notes:
         n["flags"] = _dicts(n.get("flags"))
+    notes, translations = reading_service.normalize_reading(notes, translations)
     tl = d.pop("tldr", "")
     tl = tl.strip() if isinstance(tl, str) else ""
     summary = f"## TL;DR\n{tl}" if tl else ""
@@ -454,8 +455,12 @@ def _translations(r) -> Dict[str, str]:
         return {}
     data = r.data
     items = data.get("translations") if isinstance(data, dict) else data
-    return {t["id"]: t["zh"] for t in _dicts(items)
-            if isinstance(t.get("id"), str) and t["id"] and isinstance(t.get("zh"), str) and t["zh"]}
+    out: Dict[str, str] = {}
+    for t in _dicts(items):
+        uid = reading_service.unit_id(t.get("id"))   # "[P3]" -> "P3"
+        if uid and isinstance(t.get("zh"), str) and t["zh"]:
+            out[uid] = t["zh"]
+    return out
 
 
 async def _translate_gaps(papers, ctx, res, runner: ClaudeRunner, log=None) -> Dict[str, Dict[str, str]]:
@@ -684,9 +689,14 @@ def get_reading(paper_id: str) -> Optional[dict]:
     if row is None:
         return None
     load = lambda v, default: json.loads(v) if v else default
+    # readings stored before ids were normalised may carry "[P3]" keys; repair them on read
+    units = load(row.units, [])
+    notes, translations = reading_service.normalize_reading(load(row.notes, []), load(row.translations, {}))
+    if units:
+        _verify_flags(notes, units)
     return {"paper_id": row.paper_id, "status": row.status, "source": row.source, "model": row.model,
-            "error": row.error, "units": load(row.units, []), "notes": load(row.notes, []),
-            "translations": load(row.translations, {}), "deep": load(row.deep, None),
+            "error": row.error, "units": units, "notes": notes,
+            "translations": translations, "deep": load(row.deep, None),
             "updated_at": row.updated_at.isoformat() if row.updated_at else None}
 
 
