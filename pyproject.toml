@@ -1,6 +1,6 @@
 [project]
 name = "paper-agent"
-version = "2.1.19"
+version = "2.1.20"
 description = "Pipeline Update"
 readme = "README.md"
 requires-python = ">=3.13"
