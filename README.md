@@ -260,6 +260,7 @@ All endpoints are served under the **`/api`** prefix (e.g. `GET /api/papers`) so
 | `GET` | `/api/settings` | Every editable setting with effective value, source (env var / file / default) and schema; secrets masked |
 | `PUT` | `/api/settings` | `{"values": {KEY: value, ...}}` — validates, rewrites the env file, hot-applies (schedule changes re-arm the scheduler) |
 | `PUT` | `/api/settings/profile` | `{"profile": "..."}` — update `USER_PROFILE` |
+| `POST` | `/api/settings/test-provider` | `{"provider": "anthropic" \| "openrouter" \| "openai" \| "gemini" \| "all", "api_key"?, "base_url"?}` — free read-only key check per provider (model list / key info, no generation); a draft `api_key` / `base_url` (single provider only) is used for that request and never saved |
 | `GET` | `/api/settings/llm` | Current models, gates, provider status, warnings |
 | `PUT` | `/api/settings/llm` | Update `stage1_model` / `stage2_model` / `summary_model` / `translate_model` (Claude ids) |
 | `GET` | `/api/llm/usage` | Spend: today / 7d / 30d / all-time + per task/model breakdown |

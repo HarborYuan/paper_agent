@@ -1130,6 +1130,27 @@ async def put_profile(update: ProfileUpdate):
     return {"profile": settings.USER_PROFILE, "applied": applied, "warnings": warnings}
 
 
+class ProviderTestRequest(BaseModel):
+    provider: Optional[str] = None     # anthropic | openrouter | openai | gemini | all (default)
+    api_key: Optional[str] = None      # unsaved draft key, single provider only; used for this request only
+    base_url: Optional[str] = None     # unsaved OPENAI_BASE_URL / OPENROUTER_BASE_URL, single provider only
+
+
+@api.post("/settings/test-provider")
+async def post_test_provider(req: Optional[ProviderTestRequest] = None):
+    """
+    Check API keys with a free read-only request per provider (model list / key info, no generation).
+    Uses the saved keys, or a draft api_key / base_url for one provider without saving it.
+    Returns {"results": {provider: {configured, hint, ok, status_code, latency_ms, detail, ...}}}.
+    """
+    from src.services import provider_probe
+    req = req or ProviderTestRequest()
+    try:
+        return await provider_probe.probe_providers(req.provider, req.api_key, req.base_url)
+    except provider_probe.ProbeRequestError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @api.get("/settings/llm")
 def get_llm_settings():
     """Current models / thresholds / provider status (used by the Models card)."""

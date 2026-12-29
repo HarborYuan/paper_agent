@@ -329,6 +329,14 @@ textarea.pa-input { min-height: 112px; resize: vertical; }
 .pa-dot.ok::before { background: var(--good); }
 .pa-dot.bad { color: var(--bad); }
 .pa-dot.bad::before { background: var(--bad); }
+.pa-dot.off { color: var(--muted); }
+.pa-dot.off::before { background: color-mix(in srgb, var(--muted) 55%, transparent); }
+.pa-probe { display: grid; gap: 6px; margin: -4px 0 14px; }
+.pa-probe .row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 13px; }
+.pa-probe .pa-dot { min-width: 104px; }
+.pa-probe .detail { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; color: var(--muted); }
+.pa-probe .detail.bad { color: var(--bad); }
+.pa-probe .pa-flash { margin: 0; }
 .pa-help { font-size: 13.5px; color: var(--muted); margin: 0 0 16px; }
 .pa-help.foot { margin: 16px 0 0; font-size: 12.5px; }
 .pa-help.foot > svg { display: inline; vertical-align: -2px; margin-right: 6px; }

@@ -1,6 +1,6 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import axios from 'axios';
-import { Activity, Save, RefreshCw, Search, AlertTriangle, FileCog, KeyRound, Clock, Database, User, Eye, EyeOff, Wallet, Flame, ChevronDown, FolderKanban, Send, Layers } from 'lucide-react';
+import { Activity, Save, RefreshCw, Search, AlertTriangle, FileCog, KeyRound, Clock, Database, User, Eye, EyeOff, Wallet, Flame, ChevronDown, FolderKanban, Send, Layers, PlugZap } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import TopBar from '../components/TopBar';
 
@@ -25,6 +25,14 @@ const PROVIDERS = [
     ['gemini', 'Gemini', 'GEMINI_API_KEY', 'Gemini key'],
 ];
 const PROVIDER_BY_ID = Object.fromEntries(PROVIDERS.map(p => [p[0], p]));
+// Draft settings a key test depends on: a change makes that provider's last result stale.
+const PROBE_FIELDS = {
+    anthropic: ['ANTHROPIC_API_KEY'],
+    openrouter: ['OPENROUTER_API_KEY', 'OPENROUTER_BASE_URL'],
+    openai: ['OPENAI_API_KEY', 'OPENAI_BASE_URL'],
+    gemini: ['GEMINI_API_KEY'],
+};
+const probeSig = (draft, p) => JSON.stringify(PROBE_FIELDS[p].map(k => draft[k] ?? null));
 const MODEL_KEYS = { LLM_MODEL_STAGE1: 'stage1', LLM_MODEL_STAGE2: 'stage2', LLM_MODEL_SUMMARY: 'summary', LLM_MODEL_TRANSLATE: 'translate' };
 // Which API a model id belongs to (OpenRouter serves the Claude ids).
 const modelFamily = (id) => {
@@ -69,6 +77,10 @@ export default function Settings() {
     const loadEmb = useCallback(async () => {
         try { const res = await axios.get(`${API_URL}/embeddings/status`); setEmbStatus(res.data); } catch (e) { console.error(e); }
     }, []);
+    // read-only key tests (POST /settings/test-provider); results per provider
+    const [probe, setProbe] = useState({});
+    const [probeBusy, setProbeBusy] = useState(null);   // null | 'all' | provider id
+    const [probeErr, setProbeErr] = useState(null);
     const startBackfill = async () => {
         setEmbBusy(true);
         try { const res = await axios.post(`${API_URL}/embeddings/backfill`); setEmbStatus(res.data); } catch (e) { alert(e.response?.data?.detail || 'Backfill failed'); } finally { setEmbBusy(false); }
@@ -185,6 +197,43 @@ export default function Settings() {
     });
     const nDirty = Object.keys(cfgDraft).length;
 
+    // Drop a provider's result once its draft key / base URL changes (also on save, discard, revert).
+    const sigs = Object.fromEntries(PROVIDERS.map(([p]) => [p, probeSig(cfgDraft, p)]));
+    const sigsRef = useRef(sigs);
+    const sigsKey = JSON.stringify(sigs);
+    useEffect(() => {
+        const prev = sigsRef.current;
+        const next = JSON.parse(sigsKey);
+        sigsRef.current = next;
+        const changed = Object.keys(next).filter(p => prev[p] !== next[p]);
+        if (changed.length) setProbe(r => { const n = { ...r }; changed.forEach(p => delete n[p]); return n; });
+    }, [sigsKey]);
+
+    const runProbe = async (body, which) => {
+        const sent = { ...sigsRef.current };
+        setProbeBusy(which); setProbeErr(null);
+        try {
+            const res = await axios.post(`${API_URL}/settings/test-provider`, body);
+            // keep only results whose inputs did not change while the request was in flight
+            const fresh = Object.entries(res.data.results || {}).filter(([p]) => sigsRef.current[p] === sent[p]);
+            setProbe(r => ({ ...r, ...Object.fromEntries(fresh) }));
+        } catch (e) {
+            setProbeErr(e.response?.data?.detail || 'Key test failed');
+        } finally {
+            setProbeBusy(null);
+        }
+    };
+    const testKey = () => {
+        const body = { provider: chatProvider };
+        if (cfgDraft[chatKeyName]) body.api_key = cfgDraft[chatKeyName];
+        const urlKey = { openai: 'OPENAI_BASE_URL', openrouter: 'OPENROUTER_BASE_URL' }[chatProvider];
+        if (urlKey && cfgDraft[urlKey] !== undefined) body.base_url = cfgDraft[urlKey];
+        runProbe(body, chatProvider);
+    };
+    const testAll = () => runProbe({ provider: 'all' }, 'all');
+    const draftKeys = PROVIDERS.some(([p]) => PROBE_FIELDS[p].some(k => cfgDraft[k] !== undefined));
+    const probeRows = PROVIDERS.filter(([p]) => probe[p]);
+
     const F = (key, extra = {}) => {
         const f = fieldByKey[key];
         if (!f) return null;
@@ -248,6 +297,20 @@ export default function Settings() {
                             <Chip ok={chatBatch}>Batch API {chatBatch ? 'available' : 'n/a (real time)'}</Chip>
                             <Chip ok={openrouterOk}>Embeddings → OpenRouter {openrouterOk ? '' : '(no key)'}</Chip>
                             {budget && <Chip ok={budget.remaining > 0}>{budget.family} ${budget.spent.toFixed(2)} / ${budget.budget} this cycle</Chip>}
+                            <button type="button" onClick={testKey} disabled={!!probeBusy || !chatOk} className="pa-btn small"
+                                title={`Free read-only request to ${providerLabel} with the ${cfgDraft[chatKeyName] ? 'unsaved' : 'saved'} key; nothing is saved`}>
+                                <PlugZap size={12} className={probeBusy === chatProvider ? 'animate-pulse' : ''} /> {probeBusy === chatProvider ? 'Testing…' : 'Test key'}
+                            </button>
+                            <button type="button" onClick={testAll} disabled={!!probeBusy} className="pa-btn small"
+                                title={draftKeys ? 'Tests the saved keys; unsaved edits are not included' : 'Free read-only request per provider with the saved keys'}>
+                                <PlugZap size={12} className={probeBusy === 'all' ? 'animate-pulse' : ''} /> {probeBusy === 'all' ? 'Testing…' : 'Test all keys'}
+                            </button>
+                        </div>
+                    )}
+                    {(probeRows.length > 0 || probeErr) && (
+                        <div className="pa-probe" aria-live="polite">
+                            {probeRows.map(([p, label]) => <ProbeRow key={p} label={label} r={probe[p]} />)}
+                            {probeErr && <span className="pa-flash err">{probeErr}</span>}
                         </div>
                     )}
                 </section>
@@ -468,6 +531,19 @@ function Grid({ children }) {
 
 function Chip({ ok, children }) {
     return <span className={`pa-dot ${ok ? 'ok' : 'bad'}`}>{children}</span>;
+}
+
+function ProbeRow({ label, r }) {
+    const state = r.ok ? 'ok' : (r.configured ? 'bad' : 'off');
+    const facts = [r.status_code && `HTTP ${r.status_code}`, r.latency_ms != null && `${r.latency_ms} ms`,
+        r.key_source === 'draft' ? 'unsaved key' : r.hint].filter(Boolean);
+    return (
+        <div className="row">
+            <span className={`pa-dot ${state}`}>{label}</span>
+            {facts.length > 0 && <span className="pa-meta mono">{facts.join(' · ')}</span>}
+            <span className={`detail ${state}`}>{r.detail}</span>
+        </div>
+    );
 }
 
 function SourceBadge({ field }) {
