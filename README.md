@@ -128,8 +128,8 @@ OPENROUTER_API_KEY="sk-or-..."          # embeddings
 
 # Defaults (override anytime from the Settings page)
 LLM_MODEL_STAGE1="claude-haiku-5-5"     # screen
-LLM_MODEL_STAGE2="claude-sonnet-5-5"    # review
-LLM_MODEL_SUMMARY="claude-sonnet-5-5"   # deep read
+LLM_MODEL_STAGE2="claude-haiku-5-5"     # review
+LLM_MODEL_SUMMARY="claude-sonnet-5-6"   # deep read
 CLAUDE_MONTHLY_BUDGET=80
 OPENAI_MONTHLY_BUDGET=80
 GEMINI_MONTHLY_BUDGET=80
@@ -174,7 +174,7 @@ docker-compose up -d
 | `ANTHROPIC_API_KEY` | Claude Console key (chat models when `CHAT_PROVIDER=anthropic`) | — |
 | `OPENROUTER_API_KEY` | OpenRouter key: embeddings, and chat models when `CHAT_PROVIDER=openrouter` | — |
 | `CHAT_PROVIDER` | `anthropic` (Batch API available) or `openrouter` (real time only) | `anthropic` |
-| `LLM_MODEL_STAGE1` / `LLM_MODEL_STAGE2` / `LLM_MODEL_SUMMARY` / `LLM_MODEL_TRANSLATE` | Screen / review / deep read / translation models (non-Claude ids fall back to the defaults) | `claude-haiku-5-5` / `claude-sonnet-5-5` / `claude-sonnet-5-5` / `claude-haiku-5-5` |
+| `LLM_MODEL_STAGE1` / `LLM_MODEL_STAGE2` / `LLM_MODEL_SUMMARY` / `LLM_MODEL_TRANSLATE` | Screen / review / deep read / translation models (non-Claude ids fall back to the defaults) | `claude-haiku-5-5` / `claude-haiku-5-5` / `claude-sonnet-5-6` / `claude-haiku-5-5` |
 | `SCREEN_MIN_RELEVANCE` / `DEEP_READ_MAX_PER_RUN` | Screen tier needed for review / deep reads per run (`0` = unlimited, governed by monthly budget) | `4` / `0` |
 | `LLM_USE_BATCH` / `BATCH_MAX_WAIT_MINUTES` | Message Batches API for nightly stages / wait before real-time retry | `true` / `240` |
 | `CLAUDE_MONTHLY_BUDGET` / `OPENAI_MONTHLY_BUDGET` / `GEMINI_MONTHLY_BUDGET` | Spend cap per billing cycle (USD) for each model family | `80` each |

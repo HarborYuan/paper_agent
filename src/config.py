@@ -14,8 +14,8 @@ class Settings(BaseSettings):
 
     # Claude models (editable from the Settings page, which writes the env file and hot-applies them).
     LLM_MODEL_STAGE1: str = "claude-haiku-5-5"     # screen: title + abstract -> relevance tier
-    LLM_MODEL_STAGE2: str = "claude-sonnet-5-5"    # review: abstract + first part -> verdict
-    LLM_MODEL_SUMMARY: str = "claude-sonnet-5-5"   # deep read: whole paper -> final verdict, TL;DR, notes
+    LLM_MODEL_STAGE2: str = "claude-haiku-5-5"     # review: abstract + first part -> verdict
+    LLM_MODEL_SUMMARY: str = "claude-sonnet-5-6"   # deep read: whole paper -> final verdict, TL;DR, notes
     SCORE_THRESHOLD: int = 85         # final score that counts as a push (Must Read 92-99, Worth Reading 85-91)
     STAGE2_TEXT_CHAR_LIMIT: int = 20000       # excerpt shown to the reviewer
 

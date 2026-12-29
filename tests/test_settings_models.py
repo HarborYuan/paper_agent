@@ -25,7 +25,7 @@ def test_legacy_model_ids_fall_back_to_claude(monkeypatch):
     monkeypatch.setattr(app_settings, "LLM_MODEL_STAGE1", "deepseek/deepseek-v4-flash")
     monkeypatch.setattr(app_settings, "LLM_MODEL_SUMMARY", "anthropic/claude-sonnet-5")
     cfg = get_llm_config()
-    assert cfg.stage1_model == "claude-haiku-5-5" and cfg.summary_model == "claude-sonnet-5-5"
+    assert cfg.stage1_model == "claude-haiku-5-5" and cfg.summary_model == "claude-sonnet-5-6"
     w = stale_model_warnings()
     assert any("LLM_MODEL_STAGE1" in x for x in w) and any("LLM_MODEL_SUMMARY" in x for x in w)
 

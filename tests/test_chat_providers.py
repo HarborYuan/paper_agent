@@ -698,7 +698,7 @@ def test_models_follow_the_provider(env_file, monkeypatch):
         monkeypatch.setattr(s, k, v)
     cfg = get_llm_config()
     assert (cfg.stage1_model, cfg.stage2_model, cfg.summary_model, cfg.translate_model) == \
-        ("gpt-5.4-nano", "gpt-4.1", "gpt-5.5", "gpt-5.4-nano")
+        ("gpt-6-luna", "gpt-4.1", "gpt-5.5", "gpt-6-luna")
     w = stale_model_warnings()
     assert len(w) == 2 and any("LLM_MODEL_STAGE1" in x and "OpenAI" in x for x in w)
     cfg, _ = update_llm_config(stage1_model="o4-mini")
@@ -706,7 +706,7 @@ def test_models_follow_the_provider(env_file, monkeypatch):
     with pytest.raises(ValueError):
         update_llm_config(summary_model="claude-sonnet-5-5")
     monkeypatch.setattr(s, "CHAT_PROVIDER", "gemini")
-    assert get_llm_config().summary_model == "gemini-3.1-pro-preview"
+    assert get_llm_config().summary_model == "gemini-4-hydrogen"
     with pytest.raises(ValueError):
         update_llm_config(summary_model="gpt-5.4")
     assert update_llm_config(summary_model="gemini-2.5-pro")[0].summary_model == "gemini-2.5-pro"
@@ -722,7 +722,7 @@ def test_models_endpoint_per_provider(client):
     ids = {m["id"] for m in d["models"]}
     assert d["provider"] == "gemini" and "gemini-3.1-pro-preview" in ids and not any(i.startswith("gpt") for i in ids)
     assert set(d["by_provider"]) == {"anthropic", "openrouter", "openai", "gemini"}
-    assert d["defaults"]["openai"]["summary"] == "gpt-5.4"
+    assert d["defaults"]["openai"]["summary"] == "gpt-6.1-terra"
     assert all("cache_read_price_per_m" in m for m in d["by_provider"]["openai"])
     assert client.get("/api/claude/models", params={"provider": "nope"}).status_code == 400
     assert client.get("/api/claude/models").json()["models"]       # default: the configured provider

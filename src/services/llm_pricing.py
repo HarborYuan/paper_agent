@@ -18,6 +18,7 @@ Price = Tuple[float, float, float]
 
 CLAUDE_PRICES: Dict[str, Price] = {
     "claude-haiku-5-5": (0.10, 0.50, 0.01),
+    "claude-sonnet-5-6": (2.00, 10.00, 0.10),
     "claude-sonnet-5-5": (2.00, 10.00, 0.10),
     "claude-sonnet-5": (2.00, 10.00, 0.20),
     "claude-opus-5-5": (4.00, 20.00, 0.20),
@@ -91,7 +92,8 @@ PRICE_CHANGES: Dict[str, List[Tuple[date, Price]]] = {
 }
 
 MODEL_NAMES: Dict[str, str] = {
-    "claude-haiku-5-5": "Claude Haiku 5.5", "claude-sonnet-5-5": "Claude Sonnet 5.5", "claude-sonnet-5": "Claude Sonnet 5",
+    "claude-haiku-5-5": "Claude Haiku 5.5", "claude-sonnet-5-6": "Claude Sonnet 5.6",
+    "claude-sonnet-5-5": "Claude Sonnet 5.5", "claude-sonnet-5": "Claude Sonnet 5",
     "claude-opus-5-5": "Claude Opus 5.5", "claude-opus-5": "Claude Opus 5", "claude-fable-5-2": "Claude Fable 5.2",
     "claude-haiku-4-5": "Claude Haiku 4.5",
 }
@@ -101,10 +103,10 @@ BATCH_PROVIDERS = ("anthropic", "openai", "gemini")   # OpenRouter has no batch 
 
 # Stage defaults per provider (settings key -> model id). Anthropic / OpenRouter use the code defaults.
 PROVIDER_DEFAULTS: Dict[str, Dict[str, str]] = {
-    "openai": {"LLM_MODEL_STAGE1": "gpt-5.4-nano", "LLM_MODEL_STAGE2": "gpt-5.4-mini",
-               "LLM_MODEL_SUMMARY": "gpt-5.4", "LLM_MODEL_TRANSLATE": "gpt-5.4-nano"},
-    "gemini": {"LLM_MODEL_STAGE1": "gemini-3.1-flash-lite", "LLM_MODEL_STAGE2": "gemini-3-flash-preview",
-               "LLM_MODEL_SUMMARY": "gemini-3.1-pro-preview", "LLM_MODEL_TRANSLATE": "gemini-3.1-flash-lite"},
+    "openai": {"LLM_MODEL_STAGE1": "gpt-6-luna", "LLM_MODEL_STAGE2": "gpt-6-luna",
+               "LLM_MODEL_SUMMARY": "gpt-6.1-terra", "LLM_MODEL_TRANSLATE": "gpt-6-luna"},
+    "gemini": {"LLM_MODEL_STAGE1": "gemini-3.1-flash-lite", "LLM_MODEL_STAGE2": "gemini-3.5-flash-lite",
+               "LLM_MODEL_SUMMARY": "gemini-4-hydrogen", "LLM_MODEL_TRANSLATE": "gemini-3.1-flash-lite"},
 }
 
 _DATE_SUFFIX = re.compile(r"-(\d{4}-\d{2}-\d{2}|\d{8})$")
