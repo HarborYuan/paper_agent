@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, select
 from src.database import engine
 from src.config import settings
@@ -14,6 +15,8 @@ from src.logger import logger
 
 # Upper bound on the paged daily fetch; it normally stops after 2-3 pages, at papers already in the library
 PAPER_SYNC_LIMIT = 2000
+# Waits (s) between attempts to close the run record; each attempt also waits out the SQLite busy timeout
+FINISH_RETRY_DELAYS = (5, 15, 60)
 
 
 async def score_papers(papers: List[Paper], log=None, deep_read_ids: Optional[List[str]] = None) -> Dict[str, int]:
@@ -74,7 +77,7 @@ async def run_worker(trigger: str = "scheduled"):
                              f"papers it did not finish stay queued for the next run.")
         if run_id is not None:
             info.setdefault("cost_usd", cost_since(started))
-            _record(run_service.finish, run_id, status, info, error)
+            await _finish_run(run_id, status, info, error)
 
 
 def _record(fn, *args):
@@ -84,6 +87,22 @@ def _record(fn, *args):
     except Exception as e:
         print(f"Pipeline run record failed: {type(e).__name__}: {e}")
         return None
+
+
+async def _finish_run(run_id: int, status: str, info: Dict[str, Any], error: Optional[str]) -> None:
+    """Close the run record, retrying while the database is busy: a run that ended must not stay 'running'."""
+    from src.services import run_service
+    for delay in (*FINISH_RETRY_DELAYS, None):
+        try:
+            run_service.finish(run_id, status, info, error)
+            return
+        except Exception as e:
+            if delay is None or not isinstance(e, OperationalError):
+                await logger.log(f"Run {run_id} ended as '{status}' but its record was not updated: "
+                                 f"{type(e).__name__}: {e}")
+                return
+            await logger.log(f"Run record {run_id} not updated ({type(e).__name__}), retrying in {delay}s...")
+            await asyncio.sleep(delay)
 
 
 def _has_pending_work() -> bool:

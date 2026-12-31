@@ -19,6 +19,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional
 
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import defer
 from sqlmodel import Session, select
 
@@ -306,8 +307,14 @@ async def review(papers: List[Paper], runner: ClaudeRunner, log=None, batch=None
 
     async def text_of(p):
         async with sem:
-            return await _full_text(p)
-    texts = await asyncio.gather(*(text_of(p) for p in papers))
+            try:
+                return True, await _full_text(p)
+            except Exception as e:   # e.g. its text could not be saved: only this paper waits for the next run
+                await _say(log, f"  - Review of {p.id} skipped: {type(e).__name__}: {e}")
+                return False, None
+    fetched = await asyncio.gather(*(text_of(p) for p in papers))
+    papers = [p for p, (ok, _) in zip(papers, fetched) if ok]
+    texts = [t for ok, t in fetched if ok]
     res = await runner.run([review_request(p, t, model, projects, list(candidates.get(p.id, {})))
                             for p, t in zip(papers, texts)], log, batch=batch)
     out = {}
@@ -381,21 +388,24 @@ async def _deep_read_chunk(papers: List[Paper], runner: ClaudeRunner, log=None, 
                                        "reusability": 0, "one_line_reason": "(no provisional review)"}
         # Record PREPARING before parsing HTML/PDF so a hard process kill (OOM / native crash) leaves
         # a trace on the offending paper and reset_interrupted() can trip its failure counter.
-        _upsert_reading(p.id, status="PREPARING", source=None, model=model, error=None)
         try:
+            _upsert_reading(p.id, status="PREPARING", source=None, model=model, error=None)
             units = await reading_service.fetch_units(p.id, p.pdf_url)
             if units and len(units) > MAX_READING_UNITS:
                 await _say(log, f"  - {p.id}: {len(units)} units, reading the full text instead")
                 units = None
             text = None if units else await _full_text(p)
             paper_reqs = [deep_request(p, rv, units, text, model)] + ([translate_request(p, units)] if units else [])
+            _upsert_reading(p.id, status="RUNNING", source="html" if units else "text", model=model,
+                            units=reading_service.dumps(units) if units else None, error=None)
+        except OperationalError as e:  # the database, not the paper: retried next run, not counted as a failure
+            await _say(log, f"  - Deep read of {p.id} skipped: {type(e).__name__}: {e}")
+            continue
         except Exception as e:  # one paper that cannot be prepared must not sink the whole batch
             await _say(log, f"  - Deep read of {p.id} skipped: {type(e).__name__}: {e}")
-            _deep_failed(p, f"prepare: {type(e).__name__}: {e}")
+            await _guarded(log, "deep-read failure", p, _deep_failed, p, f"prepare: {type(e).__name__}: {e}")
             continue
         ctx[p.id] = (units, rv)
-        _upsert_reading(p.id, status="RUNNING", source="html" if units else "text", model=model,
-                        units=reading_service.dumps(units) if units else None, error=None)
         reqs.extend(paper_reqs)
     res = await runner.run(reqs, log, batch=batch)
     translated = await _translate_gaps(papers, ctx, res, runner, log)
@@ -407,14 +417,14 @@ async def _deep_read_chunk(papers: List[Paper], runner: ClaudeRunner, log=None, 
         units, rv = ctx[p.id]
         r = res.get(f"deep:{p.id}")
         if r is None or not r.ok:
-            _deep_failed(p, r.error if r else "no result")
+            await _guarded(log, "deep-read failure", p, _deep_failed, p, r.error if r else "no result")
             continue
         try:
             out[p.id] = _apply_deep(p, dict(_need_object(r.data)), units, translated.get(p.id, {}), model, final,
                                     p.id in important, cfg.score_threshold)
         except Exception as e:
             await _say(log, f"  - deep result for {p.id} not applied: {type(e).__name__}: {e}")
-            _deep_failed(p, f"apply: {type(e).__name__}: {e}")
+            await _guarded(log, "deep-read failure", p, _deep_failed, p, f"apply: {type(e).__name__}: {e}")
     return out
 
 
@@ -640,7 +650,7 @@ async def run_pipeline(papers: List[Paper], runner: Optional[ClaudeRunner] = Non
     to_review = [p for p in pool if p.id in s1 and gate(p)]
     for p in pool:   # an earlier pass no longer holds (project gone, gate raised): filtered, as a fresh screen would
         if p.id in carried and not gate(p):
-            _save(p, status="FILTERED")
+            await _guarded(log, "gate", p, lambda p=p: _save(p, status="FILTERED"))
     to_review = _by_priority(to_review, important, cand, first=lambda p: -s1[p.id]["relevance"])
     n = claude_budget.affordable("review", len(to_review))
     if n < len(to_review):

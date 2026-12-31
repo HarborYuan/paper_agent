@@ -170,7 +170,7 @@ docker-compose up -d
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `PUID` / `PGID` | User/Group ID | `1000` |
-| `DATABASE_URL` | SQLite path | `sqlite:////config/paper_agent.db` |
+| `DATABASE_URL` | SQLite path. The database runs in WAL mode: keep it on a local disk, and to copy it stop the container first (or copy the `-wal` file with it) | `sqlite:////config/paper_agent.db` |
 | `ANTHROPIC_API_KEY` | Claude Console key (chat models when `CHAT_PROVIDER=anthropic`) | — |
 | `OPENROUTER_API_KEY` | OpenRouter key: embeddings, and chat models when `CHAT_PROVIDER=openrouter` | — |
 | `CHAT_PROVIDER` | `anthropic` (Batch API available) or `openrouter` (real time only) | `anthropic` |
